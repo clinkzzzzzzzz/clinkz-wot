@@ -5,11 +5,7 @@ use super::producer::{Ingress, Publication};
 use super::runtime::{Exchange, Grant, Peer};
 use super::*;
 
-#[derive(Clone, Copy)]
-pub enum Role {
-    Consumer,
-    Producer,
-}
+pub use crate::Role;
 
 pub trait Codec: Send + Sync {
     fn supports(&self, media_type: &str, coding: Option<&str>) -> bool;
@@ -33,51 +29,122 @@ pub struct PreparedForm {
     pub additional: Vec<Representation>,
 }
 
-pub struct Offer<'a> {
-    pub interface: &'a Interface,
-    pub primary: &'a PreparedForm,
-    pub controls: &'a BTreeMap<Operation, Vec<Arc<PreparedForm>>>,
-    pub base_scheme: Option<&'a str>,
-}
-
-pub struct Selection {
-    pub method: Arc<dyn ClientMethod>,
-    pub controls: BTreeMap<Operation, usize>, // one index per described control
-}
-
+/// Compile invariant work once per operation and Form. Actual addresses,
+/// protocol extensions and facility eligibility are inputs to bind.
+/// Ok(None) declines a candidate. Errors abort the entire preparation.
 pub trait ClientBinding: Send + Sync {
-    /// No traffic. Decline if the primary and its control forms cannot
-    /// address the same job or subscription. Errors abort preparation.
-    fn compile(self: Arc<Self>, offer: &Offer<'_>) -> Result<Option<Selection>>;
+    fn compile(
+        self: Arc<Self>,
+        interface: &Interface,
+        path: &PreparedForm,
+    ) -> Result<Option<Arc<dyn ClientMapping>>>;
+}
+
+pub trait ClientMapping: Send + Sync {
+    /// No traffic. A compatible mapping may return itself as the method.
+    fn bind(
+        self: Arc<Self>,
+        instance: &Instance,
+        path: &PreparedForm,
+    ) -> Result<Option<ClientRoute>>;
+}
+
+pub enum ClientRoute {
+    Start(Arc<dyn ClientMethod>, Option<Domain>),
+    Control(Arc<dyn Control>, Domain),
 }
 
 pub trait ClientMethod: Send + Sync {
-    fn check_instance(
-        &self,
-        td: &ThingDescription,
-        primary: &PreparedForm,
-        controls: &BTreeMap<Operation, Arc<PreparedForm>>,
-    ) -> Result<()>;
     fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>>;
+}
+
+/// A native session or explicit profile supplies the relationship. Sharing
+/// this object commits the participants to one interpretation of T. Each
+/// binding also checks the actual instance before offering a route.
+type Relation = dyn Fn(&Instance, &PreparedForm, &PreparedForm) -> bool + Send + Sync;
+#[derive(Clone)]
+pub struct Domain(Arc<Relation>);
+
+impl Domain {
+    pub(crate) fn connects(
+        &self,
+        other: &Self,
+        instance: &Instance,
+        start: &PreparedForm,
+        control: &PreparedForm,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && (self.0)(instance, start, control)
+    }
+}
+
+pub struct Correlation<T> {
+    domain: Domain,
+    marker: std::marker::PhantomData<fn(T) -> T>,
+}
+
+/// Only a selected control from the same domain may interpret this value.
+/// No protocol identifier is converted to an Engine-wide wire format.
+#[derive(Clone)]
+pub struct Continuation {
+    domain: Domain,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl<T: Send + Sync + 'static> Correlation<T> {
+    pub fn new(
+        relates: impl Fn(&Instance, &PreparedForm, &PreparedForm) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            domain: Domain(Arc::new(relates)),
+            marker: std::marker::PhantomData,
+        }
+    }
+    pub fn domain(&self) -> Domain {
+        self.domain.clone()
+    }
+    pub fn capture(&self, value: T) -> Continuation {
+        Continuation {
+            domain: self.domain(),
+            value: Arc::new(value),
+        }
+    }
+    pub fn recover(&self, reference: Continuation) -> Result<Arc<T>> {
+        if !Arc::ptr_eq(&reference.domain.0, &self.domain.0) {
+            return Err(Failure::Conflict);
+        }
+        reference.value.downcast().map_err(|_| Failure::Conflict)
+    }
 }
 
 pub enum Started {
     Finished(Reply),
+    /// An ongoing invocation with declared controls must supply its identity.
     Accepted {
         acknowledgement: Reply,
-        action: Option<Arc<dyn RemoteAction>>,
+        reference: Option<Continuation>,
     },
     Subscribed {
         acknowledgement: Reply,
         source: Box<dyn Source>,
+        reference: Option<Continuation>,
     },
 }
 
-/// The binding owns the invocation token or returned resource. Each control
-/// uses its own form, policy decision and representation.
-pub trait RemoteAction: Send + Sync {
-    fn query(&self, call: Exchange) -> BoxFuture<'_, Outcome<Status>>;
-    fn cancel(&self, call: Exchange) -> BoxFuture<'_, Outcome<Reply>>;
+pub enum Controlled {
+    Status(Status),
+    Cancelled(Reply), // response to the request, possibly only an acknowledgement
+    Stopped,
+}
+
+/// Use the selected control's own representation, policy and real destination.
+/// A query and a cancellation can execute concurrently on the same reference.
+pub trait Control: Send + Sync {
+    fn run(
+        &self,
+        call: Exchange,
+        reference: Continuation,
+        input: Option<Value>,
+    ) -> BoxFuture<'_, Outcome<Controlled>>;
 }
 
 pub struct Delivery {
@@ -97,11 +164,6 @@ pub trait Respond: Send {
 /// Drop detaches local interest. The driver completes any outstanding teardown.
 pub trait Source: Send {
     fn next(&mut self) -> BoxFuture<'_, Outcome<Option<Delivery>>>;
-    fn stop(
-        self: Box<Self>,
-        control: Option<Exchange>,
-        input: Option<Value>,
-    ) -> BoxFuture<'static, Outcome<()>>;
 }
 
 pub trait ServerBinding: Send + Sync {
@@ -111,8 +173,23 @@ pub trait ServerBinding: Send + Sync {
         &self,
         interface: &Interface,
         path: &PreparedForm,
-        base_scheme: Option<&str>,
-    ) -> Result<Option<Arc<dyn ServerMethod>>>;
+    ) -> Result<Option<Arc<dyn ServerMapping>>>;
+}
+
+pub trait ServerMapping: Send + Sync {
+    fn bind(
+        self: Arc<Self>,
+        instance: &Instance,
+        path: &PreparedForm,
+    ) -> Result<Option<ServerRoute>>;
+}
+
+#[derive(Clone)]
+pub struct ServerRoute {
+    pub method: Arc<dyn ServerMethod>,
+    /// Publishers in one domain share the service that retains and resolves
+    /// the original Job or Interest under its registration and principal.
+    pub domain: Option<Domain>,
 }
 
 pub trait ServerMethod: Send + Sync {

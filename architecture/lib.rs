@@ -60,18 +60,70 @@ impl Operation {
         }
     }
 
-    pub fn is_control(self) -> bool {
+    pub fn primary(self) -> Self {
         use Operation::*;
-        matches!(
-            self,
-            QueryAction
-                | CancelAction
-                | UnobserveProperty
-                | UnobserveAllProperties
-                | UnsubscribeEvent
-                | UnsubscribeAllEvents
-        )
+        match self {
+            QueryAction | CancelAction => InvokeAction,
+            UnobserveProperty => ObserveProperty,
+            UnobserveAllProperties => ObserveAllProperties,
+            UnsubscribeEvent => SubscribeEvent,
+            UnsubscribeAllEvents => SubscribeAllEvents,
+            _ => self,
+        }
     }
+
+    pub fn is_control(self) -> bool {
+        self.primary() != self
+    }
+}
+
+/// One declared operation on one Form, after interpreting TD defaults.
+/// A provisioning tool can emit these directly from an admitted description.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FormOp<'a> {
+    pub name: Option<&'a str>,
+    pub op: Operation,
+    pub form: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Consumer,
+    Producer,
+}
+
+impl FormOp<'_> {
+    pub fn covers(&self, other: &FormOp<'_>, role: Role) -> bool {
+        self.name == other.name
+            && self.op == other.op
+            && (role == Role::Consumer || self.form == other.form)
+    }
+}
+
+/// Check relationships against the actual selected routes. Every primary
+/// must have each declared kind of control. Every control needs an origin.
+pub fn linked<'a, T: 'a>(
+    routes: impl Iterator<Item = &'a T> + Clone,
+    operation: impl Fn(&'a T) -> FormOp<'a>,
+    connects: impl Fn(&T, &T) -> bool,
+) -> bool {
+    routes.clone().all(|route| {
+        let current = operation(route);
+        let operation = &operation;
+        let related = |op| {
+            routes.clone().filter(move |r| {
+                let other = operation(r);
+                other.name == current.name && other.op == op
+            })
+        };
+        if current.op.is_control() {
+            related(current.op.primary()).any(|start| connects(start, route))
+        } else {
+            current.op.controls().iter().all(|&op| {
+                related(op).next().is_none() || related(op).any(|control| connects(route, control))
+            })
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

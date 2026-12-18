@@ -1,5 +1,5 @@
 use super::binding::*;
-use super::description::{Form, Interface, ThingDescription};
+use super::description::{Interface, ThingDescription};
 use super::*;
 use std::sync::{
     Mutex,
@@ -24,15 +24,15 @@ pub enum Purpose {
 }
 
 pub trait Security: Send + Sync {
-    /// Select a supported conjunction for a Consumer. A Producer must
-    /// preserve and honor the complete advertised formula or decline.
-    /// Static eligibility does not authorize an individual operation.
-    fn select(&self, role: Role, interface: &Interface, form: &Form) -> Result<Option<Vec<Name>>>;
+    /// Qualify the actual endpoint and credential association. A Consumer
+    /// needs one supported conjunction. Publishers honor the full formula.
+    /// Eligibility grants no permission to send, handle or disclose.
+    fn supports(&self, role: Role, instance: &Instance, path: &PreparedForm) -> Result<bool>;
     fn authorize(
         &self,
         purpose: Purpose,
         registration: RegistrationId,
-        td: &ThingDescription,
+        instance: &Instance,
         path: &PreparedForm,
         peer: &Peer,
     ) -> Result<Grant>;
@@ -248,10 +248,10 @@ impl Deployment {
         }
         Ok(())
     }
-    pub(crate) fn register(self: &Arc<Self>, td: ThingDescription) -> Result<Arc<Registration>> {
+    pub(crate) fn register(self: &Arc<Self>, instance: Instance) -> Result<Arc<Registration>> {
         self.admit(false)?;
         Ok(Arc::new(Registration {
-            td,
+            instance,
             deployment: self.clone(),
             active: AtomicBool::new(false),
             lifetime: Lifetime::default(),
@@ -270,7 +270,7 @@ impl PartialEq for RegistrationId {
 impl Eq for RegistrationId {}
 
 pub struct Registration {
-    pub(crate) td: ThingDescription,
+    pub instance: Instance,
     deployment: Arc<Deployment>,
     active: AtomicBool,
     lifetime: Lifetime,
@@ -281,7 +281,7 @@ impl Registration {
         RegistrationId(Arc::downgrade(self))
     }
     pub fn description(&self) -> &ThingDescription {
-        &self.td
+        &self.instance.td
     }
 
     pub(crate) fn activate(&self) -> Result<()> {
@@ -327,10 +327,10 @@ impl Registration {
         peer: &Peer,
     ) -> Result<Grant> {
         self.check()?;
-        let grant = self
-            .deployment
-            .security
-            .authorize(purpose, self.id(), &self.td, path, peer)?;
+        let grant =
+            self.deployment
+                .security
+                .authorize(purpose, self.id(), &self.instance, path, peer)?;
         self.check()?;
         Ok(grant)
     }
@@ -364,13 +364,28 @@ impl Exchange {
     pub(crate) fn new(
         owner: &Arc<Registration>,
         path: Arc<PreparedForm>,
-        options: Options,
+        mut options: Options,
     ) -> Result<Self> {
         if options.deadline <= std::time::Instant::now() {
             return Err(Failure::Deadline);
         }
         owner.admit(path.key.op.is_control())?;
-        validate_variables(owner.td.interface(), &path, &options.variables)?;
+        if let Some(fixed) = owner.instance.variables.get(&path.form.index) {
+            for (name, value) in fixed {
+                if options
+                    .variables
+                    .insert(name.clone(), value.clone())
+                    .is_some()
+                {
+                    return Err(Failure::InvalidData);
+                }
+            }
+        }
+        validate_variables(
+            owner.description().interface(),
+            &path.key,
+            &options.variables,
+        )?;
         Ok(Self {
             owner: owner.clone(),
             path,
@@ -384,7 +399,11 @@ impl Exchange {
             .base
             .as_deref()
             .or(identity.retrieved_from.as_deref());
-        resolve(base, &self.path.form.href, &self.options.variables)
+        resolve(
+            base,
+            &self.owner.description().endpoint(&self.path.form).href,
+            &self.options.variables,
+        )
     }
 
     pub fn authorize(&self, destination: &Peer) -> Result<Grant> {
@@ -399,15 +418,13 @@ fn resolve(base: Option<&str>, href: &str, variables: &Map<Value>) -> Result<Nam
     todo!("expand RFC 6570 variables and resolve against the applicable base")
 }
 
-fn validate_variables(
+pub(crate) fn validate_variables(
     interface: &Interface,
-    path: &PreparedForm,
+    key: &Key,
     values: &Map<Value>,
 ) -> Result<()> {
     for name in values.keys() {
-        let schema = interface
-            .variable(&path.key, name)
-            .ok_or(Failure::InvalidData)?;
+        let schema = interface.variable(key, name).ok_or(Failure::InvalidData)?;
         schema.check(super::data::Direction::ToThing, &values[name])?;
     }
     Ok(())

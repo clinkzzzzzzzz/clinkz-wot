@@ -8,12 +8,15 @@ use wot::host::{
     ThingModel, Value,
     binding::{Codec, Executor},
     consumer::Response,
-    description::{Discovery, Identity, InstanceSpec},
+    description::{Discovery, Endpoint, Identity, InstanceSpec},
     preparation::PreparedConsumer,
     producer::Handled,
     runtime::{Peer, Security, StartError},
 };
 use wot::{Failure, Operation};
+
+#[path = "application/jobs.rs"]
+pub mod jobs;
 
 pub fn configure(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Builder {
     Builder::new(security, codecs)
@@ -143,7 +146,7 @@ pub async fn receive_one(
 /// only while the application needs one. No per-device compilation cache.
 pub struct Fleet {
     prototype: ThingDescription,
-    compiled: Arc<PreparedConsumer>,
+    compiled: PreparedConsumer,
 }
 
 impl Fleet {
@@ -154,8 +157,16 @@ impl Fleet {
         })
     }
 
-    pub fn open(&self, device: Identity) -> Result<ConsumedThing> {
-        self.compiled.attach(self.prototype.with_identity(device)?)
+    pub fn open(
+        &self,
+        device: Identity,
+        endpoints: Arc<[Endpoint]>,
+        credentials: Name,
+    ) -> Result<ConsumedThing> {
+        let td = self.prototype.specialize(device, endpoints)?;
+        let mut instance = wot::host::Instance::from(td);
+        instance.credential_set = Some(credentials);
+        self.compiled.attach(instance)
     }
 }
 
@@ -167,7 +178,11 @@ pub struct Gateway {
 }
 
 impl Behavior for Gateway {
-    fn supports(&self, key: &Key) -> bool {
+    fn supports(&self, _: &ThingDescription, path: &wot::host::binding::PreparedForm) -> bool {
+        let key = &path.key;
+        if !path.form.additional.is_empty() {
+            return false;
+        }
         key.op == Operation::ReadProperty
             && key.name.as_ref().is_some_and(|n| {
                 self.names.get(n).is_some_and(|upstream| {

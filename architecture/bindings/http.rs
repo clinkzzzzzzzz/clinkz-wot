@@ -1,100 +1,121 @@
 use super::*;
 
-// HTTP. A compiled method retains a pool reference and the mapping choices.
-// The concrete URI, credentials and body are determined per exchange.
+/// A profile supplies this relationship to all participating bindings.
+pub struct StatusResource {
+    pub uri: Name,
+}
+
 pub struct Http<Pool> {
     pub pool: Arc<Pool>,
     pub principal: Name,
+    pub actions: Option<Arc<Correlation<StatusResource>>>,
 }
 
 struct HttpMethod<P> {
-    pool: Arc<P>,
-    principal: Name,
+    client: Arc<Http<P>>,
     method: Name,
     asynchronous: bool,
 }
 
-fn method(path: &PreparedForm) -> Result<Option<Name>> {
+fn default_method(op: Operation) -> Option<Name> {
     use Operation::*;
-    let default = match path.key.op {
-        ReadProperty | ReadAllProperties | ReadMultipleProperties => "GET",
-        WriteProperty | WriteAllProperties | WriteMultipleProperties => "PUT",
-        InvokeAction => "POST",
-        _ => return Ok(None),
-    };
-    match path
-        .form
+    Some(
+        match op {
+            ReadProperty | ReadAllProperties | ReadMultipleProperties => "GET",
+            WriteProperty | WriteAllProperties | WriteMultipleProperties => "PUT",
+            InvokeAction => "POST",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+fn method(instance: &Instance, path: &PreparedForm, default: &Name) -> Result<Name> {
+    match instance
+        .td
+        .endpoint(&path.form)
         .terms
         .get("http://www.w3.org/2011/http#methodName")
     {
-        Some(Value::Text(name)) => Ok(Some(name.clone())),
-        None => Ok(Some(default.into())),
+        Some(Value::Text(name)) => Ok(name.clone()),
+        None => Ok(default.clone()),
         _ => Err(Failure::InvalidDescription),
     }
 }
 
 impl<P: Send + Sync + 'static> ClientBinding for Http<P> {
-    fn compile(self: Arc<Self>, offer: &Offer<'_>) -> Result<Option<Selection>> {
-        if !matches!(
-            scheme(offer.primary, offer.base_scheme),
-            Some("http" | "https")
-        ) {
+    fn compile(
+        self: Arc<Self>,
+        interface: &Interface,
+        path: &PreparedForm,
+    ) -> Result<Option<Arc<dyn ClientMapping>>> {
+        if path.form.subprotocol.is_some() {
             return Ok(None);
         }
-        if offer.primary.form.subprotocol.is_some() {
-            return Ok(None);
-        }
-        let mut controls = BTreeMap::new();
-        let mut asynchronous = false;
-        if offer.primary.key.op == Operation::InvokeAction {
-            let action = offer.interface.interaction(&offer.primary.key).unwrap();
-            if !matches!(
-                action.kind,
+        let asynchronous = path.key.op.primary() == Operation::InvokeAction
+            && !matches!(
+                interface.interaction(&path.key).unwrap().kind,
                 description::Affordance::Action {
                     synchronous: Some(true),
                     ..
                 }
-            ) {
-                // Only a recognized profile permits a returned status address
-                // to determine subsequent destinations.
-                if !uses_status_resource(offer.interface, offer.primary) {
-                    return Ok(None);
-                }
-                asynchronous = true;
-                for (&op, alternatives) in offer.controls {
-                    let Some(index) = alternatives.iter().position(|path| {
-                        matches!(scheme(path, offer.base_scheme), Some("http" | "https"))
-                            && uses_status_resource(offer.interface, path)
-                    }) else {
-                        return Ok(None);
-                    };
-                    controls.insert(op, index);
-                }
-            }
-        }
-        if controls.len() != offer.controls.len() {
+            );
+        if asynchronous && self.actions.is_none() {
             return Ok(None);
         }
-        let Some(method) = method(offer.primary)? else {
-            return Ok(None);
+        let method = match path.key.op {
+            Operation::QueryAction if asynchronous => "GET".into(),
+            Operation::CancelAction if asynchronous => "DELETE".into(),
+            op => match default_method(op) {
+                Some(method) => method,
+                None => return Ok(None),
+            },
         };
-        Ok(Some(Selection {
-            method: Arc::new(HttpMethod {
-                pool: self.pool.clone(),
-                principal: self.principal.clone(),
+        Ok(Some(Arc::new(HttpMethod {
+            client: self,
+            method,
+            asynchronous,
+        })))
+    }
+}
+
+impl<P: Send + Sync + 'static> ClientMapping for HttpMethod<P> {
+    fn bind(
+        self: Arc<Self>,
+        instance: &Instance,
+        path: &PreparedForm,
+    ) -> Result<Option<ClientRoute>> {
+        if !matches!(scheme(instance, path), Some("http" | "https")) {
+            return Ok(None);
+        }
+        let method = method(instance, path, &self.method)?;
+        if self.asynchronous && !uses_status_resource(instance, path, &method) {
+            return Ok(None);
+        }
+        let bound = if self.method == method {
+            self
+        } else {
+            Arc::new(Self {
+                client: self.client.clone(),
                 method,
-                asynchronous,
-            }),
-            controls,
+                asynchronous: self.asynchronous,
+            })
+        };
+        let domain = bound.asynchronous.then(|| bound.actions().domain());
+        Ok(Some(if path.key.op.is_control() {
+            ClientRoute::Control(bound, domain.unwrap())
+        } else {
+            ClientRoute::Start(bound, domain)
         }))
     }
 }
 
-fn uses_status_resource(interface: &Interface, path: &PreparedForm) -> bool {
-    todo!("check the selected profile, method and form rules for a status resource")
+fn uses_status_resource(instance: &Instance, path: &PreparedForm, method: &str) -> bool {
+    todo!("verify this endpoint's profile, method and status-resource rules")
 }
 
 struct HttpReply {
+    accepted: bool,
     status_resource: Option<Name>, // resolved using the actual response URI
     alternative: Option<usize>,    // matched from status, headers and form terms
     body: Result<Option<Vec<u8>>>,
@@ -102,19 +123,15 @@ struct HttpReply {
 }
 
 impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
-    fn check_instance(
-        &self,
-        td: &ThingDescription,
-        primary: &PreparedForm,
-        controls: &BTreeMap<Operation, Arc<PreparedForm>>,
-    ) -> Result<()> {
-        todo!("check relative target resolution and eligibility for this pool")
-    }
-
     fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>> {
         Box::pin(async move {
             let peer = Peer {
-                principal: self.principal.clone(),
+                principal: call
+                    .owner
+                    .instance
+                    .principal
+                    .clone()
+                    .unwrap_or_else(|| self.client.principal.clone()),
                 endpoint: call.target()?,
             };
             let bytes = match &request {
@@ -149,17 +166,15 @@ impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
                     effect: reply.effect,
                     branch: Some(value.branch),
                 })?;
-            if let (true, Some(resource)) = (self.asynchronous, reply.status_resource) {
-                let action = HttpAction {
-                    pool: self.pool.clone(),
-                    peer: Peer {
-                        principal: self.principal.clone(),
-                        endpoint: resource,
-                    },
-                };
+            if self.asynchronous && reply.accepted {
+                let uri = reply.status_resource.ok_or(Error {
+                    cause: Failure::InvalidData,
+                    effect: reply.effect,
+                    branch: Some(value.branch),
+                })?;
                 Ok(Started::Accepted {
                     acknowledgement: value,
-                    action: Some(Arc::new(action)),
+                    reference: Some(self.actions().capture(StatusResource { uri })),
                 })
             } else {
                 Ok(Started::Finished(value))
@@ -169,6 +184,13 @@ impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
 }
 
 impl<P> HttpMethod<P> {
+    fn actions(&self) -> &Correlation<StatusResource> {
+        self.client
+            .actions
+            .as_deref()
+            .expect("qualified asynchronous profile")
+    }
+
     async fn exchange(
         &self,
         call: &Exchange,
@@ -177,35 +199,57 @@ impl<P> HttpMethod<P> {
         request: &Request,
         body: Option<Vec<u8>>,
     ) -> Outcome<HttpReply> {
-        let (pool, method) = (&self.pool, &self.method);
+        let (pool, method) = (&self.client.pool, &self.method);
         todo!(
             "use the SDK, apply the grant, enforce deadline and body limit, classify before buffering"
         )
     }
 }
 
-// Control state belongs to one invocation. No lookup of the current
-// registration by name and no reuse of the grant that authorized Invoke.
-struct HttpAction<P> {
-    pool: Arc<P>,
-    peer: Peer,
-}
-
-impl<P: Send + Sync> RemoteAction for HttpAction<P> {
-    fn query(&self, call: Exchange) -> BoxFuture<'_, Outcome<Status>> {
+impl<P: Send + Sync> Control for HttpMethod<P> {
+    fn run(
+        &self,
+        call: Exchange,
+        reference: Continuation,
+        _: Option<Value>,
+    ) -> BoxFuture<'_, Outcome<Controlled>> {
         Box::pin(async move {
-            let grant = call.authorize(&self.peer)?;
-            let request = (&self.pool, &self.peer.endpoint, grant, &call.path);
-            todo!("issue the profile's status request and decode using the Query response mapping")
+            let status = self.actions().recover(reference)?;
+            let peer = Peer {
+                principal: call
+                    .owner
+                    .instance
+                    .principal
+                    .clone()
+                    .unwrap_or_else(|| self.client.principal.clone()),
+                endpoint: status.uri.clone(),
+            };
+            let grant = call.authorize(&peer)?;
+            let response = self.control(&call, &peer, grant).await?;
+            call.owner
+                .authorize(Purpose::Disclose, &call.path, &peer)
+                .map_err(|cause| Error {
+                    cause,
+                    effect: Effect::Unknown,
+                    branch: None,
+                })?;
+            Ok(response)
         })
     }
+}
 
-    fn cancel(&self, call: Exchange) -> BoxFuture<'_, Outcome<Reply>> {
-        Box::pin(async move {
-            let grant = call.authorize(&self.peer)?;
-            let request = (&self.pool, &self.peer.endpoint, grant, &call.path);
-            todo!("submit the cancellation and distinguish acceptance from confirmed termination")
-        })
+impl<P> HttpMethod<P> {
+    async fn control(&self, call: &Exchange, peer: &Peer, grant: Grant) -> Outcome<Controlled> {
+        let request = (
+            &self.client.pool,
+            &self.method,
+            &peer.endpoint,
+            grant,
+            &call.path,
+        );
+        todo!(
+            "issue the profile operation with its own response mapping and validate any final Action output"
+        )
     }
 }
 
@@ -255,14 +299,24 @@ impl<R: Send + Sync + 'static> ServerBinding for HttpPublisher<R> {
 
     fn compile(
         &self,
-        _: &Interface,
+        interface: &Interface,
         path: &PreparedForm,
-        base: Option<&str>,
-    ) -> Result<Option<Arc<dyn ServerMethod>>> {
-        if !matches!(scheme(path, base), Some("http" | "https")) {
+    ) -> Result<Option<Arc<dyn ServerMapping>>> {
+        if path.form.subprotocol.is_some() {
             return Ok(None);
         }
-        let Some(method) = method(path)? else {
+        if path.key.op == Operation::InvokeAction
+            && !matches!(
+                interface.interaction(&path.key).unwrap().kind,
+                description::Affordance::Action {
+                    synchronous: Some(true),
+                    ..
+                }
+            )
+        {
+            return Ok(None);
+        }
+        let Some(method) = default_method(path.key.op) else {
             return Ok(None);
         };
         Ok(Some(Arc::new(Route {
@@ -273,15 +327,38 @@ impl<R: Send + Sync + 'static> ServerBinding for HttpPublisher<R> {
     }
 }
 
-impl<R: Send + Sync + 'static> ServerMethod for Route<R> {
+struct LocalRoute<R> {
+    router: Arc<Listener<R>>,
+    key: (Name, Name),
+}
+
+impl<R: Send + Sync + 'static> ServerMapping for Route<R> {
+    fn bind(
+        self: Arc<Self>,
+        instance: &Instance,
+        path: &PreparedForm,
+    ) -> Result<Option<ServerRoute>> {
+        if !matches!(scheme(instance, path), Some("http" | "https")) {
+            return Ok(None);
+        }
+        let Some(uri) = local_uri(&self.origin, instance, path)? else {
+            return Ok(None);
+        };
+        let key = (method(instance, path, &self.method)?, uri);
+        Ok(Some(ServerRoute {
+            method: Arc::new(LocalRoute {
+                router: self.router.clone(),
+                key,
+            }),
+            domain: None, // this publisher only serves finite interactions
+        }))
+    }
+}
+
+impl<R: Send + Sync + 'static> ServerMethod for LocalRoute<R> {
     fn mount(&self, ingress: Ingress) -> BoxFuture<'_, Result<Box<dyn Mount>>> {
         Box::pin(async move {
-            let uri = local_uri(
-                &self.origin,
-                &ingress.path.form.href,
-                ingress.description().identity(),
-            )?;
-            let key = (self.method.clone(), uri);
+            let key = self.key.clone();
             let registration = ingress.registration();
             let mut routes = self.router.routes.lock().unwrap();
             if routes.contains_key(&key) {
@@ -297,7 +374,7 @@ impl<R: Send + Sync + 'static> ServerMethod for Route<R> {
     }
 }
 
-fn local_uri(origin: &str, href: &str, identity: &Identity) -> Result<Name> {
+fn local_uri(origin: &str, instance: &Instance, path: &PreparedForm) -> Result<Option<Name>> {
     todo!("resolve a static served URI and require this listener's origin")
 }
 

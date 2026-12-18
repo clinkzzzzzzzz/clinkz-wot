@@ -9,7 +9,8 @@ pub struct Producer {
 }
 
 pub trait Behavior: Send + Sync {
-    fn supports(&self, key: &Key) -> bool;
+    /// Commit to the operation, including declared inputs and responses.
+    fn supports(&self, td: &ThingDescription, path: &PreparedForm) -> bool;
     fn handle(
         &self,
         caller: &Peer,
@@ -79,7 +80,7 @@ impl Ingress {
         self.owner.id()
     }
     pub fn description(&self) -> &ThingDescription {
-        &self.owner.td
+        self.owner.description()
     }
 
     pub async fn dispatch(
@@ -94,14 +95,14 @@ impl Ingress {
         let answer = match request {
             Incoming::Start(request) => {
                 self.path
-                    .validate_request(self.owner.td.interface(), &request)?;
+                    .validate_request(self.owner.description().interface(), &request)?;
                 Answer::Start(self.behavior.handle(&peer, request, options).await?)
             }
             Incoming::Query(job) => Answer::Status(job.query().await?),
             Incoming::Cancel(job) => Answer::Control(job.cancel().await?),
             Incoming::Stop(interest, input) => {
                 self.path
-                    .validate_stop(self.owner.td.interface(), input.as_ref())?;
+                    .validate_stop(self.owner.description().interface(), input.as_ref())?;
                 Answer::Control(interest.stop(input).await?)
             }
         };
@@ -139,8 +140,7 @@ impl Publication {
 
 pub struct ExposedThing {
     owner: Arc<Registration>,
-    definition: Arc<PreparedProducer>,
-    mounts: Vec<Box<dyn Mount>>,
+    mounts: Vec<(Arc<PreparedForm>, Box<dyn Mount>)>,
 }
 
 impl Producer {
@@ -156,9 +156,8 @@ impl Producer {
                 .communication
                 .push(publisher.describe(model, &identity)?);
         }
-        processor
-            .instantiate(model, instance)?
-            .with_identity(identity)
+        instance.identity = Some(identity);
+        processor.instantiate(model, instance)
     }
 
     pub async fn expose(
@@ -172,46 +171,38 @@ impl Producer {
 
 impl PreparedProducer {
     pub async fn expose(
-        self: &Arc<Self>,
-        td: ThingDescription,
+        &self,
+        instance: impl Into<Instance>,
         behavior: Arc<dyn Behavior>,
     ) -> Result<ExposedThing> {
-        if !Arc::ptr_eq(&self.interface, &td.interface)
-            || self.base_scheme.as_deref() != td.identity().base_scheme()
-        {
-            return Err(Failure::Conflict);
-        }
-        let owner = self.deployment.register(td)?;
-        let mut mounts = Vec::with_capacity(self.routes.len());
-        if self
-            .routes
+        let mut instance = instance.into();
+        let routes = self.select(&mut instance)?;
+        if routes
             .iter()
-            .any(|(path, _)| !behavior.supports(&path.key))
+            .any(|r| !behavior.supports(&instance.td, &r.path))
         {
             return Err(Failure::Unsupported);
         }
-        for (path, server) in &self.routes {
+        let owner = self.deployment.register(instance)?;
+        let mut mounts = Vec::with_capacity(routes.len());
+        for route in routes {
             let ingress = Ingress {
                 owner: owner.clone(),
-                path: path.clone(),
+                path: route.path.clone(),
                 behavior: behavior.clone(),
             };
-            mounts.push(server.mount(ingress).await?);
+            mounts.push((route.path, route.server.method.mount(ingress).await?));
         }
         // Before activation, dispatch refuses every route. Early return drops
         // the provisional mounts without touching any previously exposed Thing.
         owner.activate()?;
-        Ok(ExposedThing {
-            owner,
-            definition: self.clone(),
-            mounts,
-        })
+        Ok(ExposedThing { owner, mounts })
     }
 }
 
 impl ExposedThing {
     pub fn description(&self) -> &ThingDescription {
-        &self.owner.td
+        self.owner.description()
     }
 
     pub fn property_changed(&self, name: Name, value: Value) -> Result<Vec<Result<()>>> {
@@ -249,12 +240,12 @@ impl ExposedThing {
     ) -> Result<Vec<Result<()>>> {
         self.owner.admit(false)?;
         self.owner
-            .td
+            .description()
             .interface()
             .check_occurrence(single == Operation::SubscribeEvent, &occurrence)?;
         let occurrence = Arc::new(occurrence);
         let mut receipts = vec![];
-        for ((path, _), mount) in self.definition.routes.iter().zip(&self.mounts) {
+        for (path, mount) in &self.mounts {
             if path.key.op == group
                 || (path.key.op == single && path.key.name.as_ref() == Some(&occurrence.member))
             {

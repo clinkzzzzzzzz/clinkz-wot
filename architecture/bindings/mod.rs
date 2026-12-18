@@ -13,16 +13,16 @@ use wot::host::{
 };
 use wot::{Effect, Failure, Operation};
 
-fn scheme<'a>(path: &'a PreparedForm, base_scheme: Option<&'a str>) -> Option<&'a str> {
-    path.form
-        .href
-        .split_once(':')
+fn scheme<'a>(instance: &'a Instance, path: &PreparedForm) -> Option<&'a str> {
+    let href = &instance.td.endpoint(&path.form).href;
+    href.split_once(':')
+        .filter(|(prefix, _)| !prefix.contains(['/', '?', '#', '{']))
         .map(|(scheme, _)| scheme)
-        .or(base_scheme)
+        .or_else(|| instance.td.identity().base_scheme())
 }
 
 mod http;
 mod mqtt;
 
-pub use http::{Http, HttpPublisher, Listener};
+pub use http::{Http, HttpPublisher, Listener, StatusResource};
 pub use mqtt::Broker;

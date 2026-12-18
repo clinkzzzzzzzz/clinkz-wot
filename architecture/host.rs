@@ -23,7 +23,7 @@ pub type Result<T> = std::result::Result<T, Failure>;
 
 /// Document numbers keep their lexical representation. Binary values are
 /// available to payload codecs without a JSON round trip.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -96,6 +96,28 @@ impl Request {
             Self::ObserveAll => Key::root(ObserveAllProperties),
             Self::Subscribe { event, .. } => Key::named(SubscribeEvent, event.clone()),
             Self::SubscribeAll(_) => Key::root(SubscribeAllEvents),
+        }
+    }
+}
+
+/// Deployment inputs remain outside the TD. A caller can supply a TD alone.
+pub struct Instance {
+    pub td: ThingDescription,
+    pub principal: Option<Name>,
+    pub credential_set: Option<Name>,
+    pub routing: Map<Value>,
+    /// Persistent URI operands scoped to one Form.
+    pub variables: BTreeMap<usize, Map<Value>>,
+}
+
+impl From<ThingDescription> for Instance {
+    fn from(td: ThingDescription) -> Self {
+        Self {
+            td,
+            principal: None,
+            credential_set: None,
+            routing: Map::new(),
+            variables: BTreeMap::new(),
         }
     }
 }

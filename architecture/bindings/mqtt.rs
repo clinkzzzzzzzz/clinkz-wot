@@ -9,6 +9,7 @@ pub struct Broker<S> {
 
 struct Session<S> {
     sdk: S,
+    interests: Correlation<ReceiverId>,
     principal: Name,
     filters: Mutex<Map<Filter>>,
     next: std::sync::atomic::AtomicU64,
@@ -20,6 +21,13 @@ impl<S> Broker<S> {
     pub fn new(sdk: S, principal: Name, max_filters: usize, max_receivers: usize) -> Self {
         let session = Arc::new(Session {
             sdk,
+            interests: Correlation::new(|instance, primary, control| {
+                let start = primary.form.index;
+                let stop = control.form.index;
+                let endpoints = instance.td.endpoints();
+                endpoints[start].href == endpoints[stop].href
+                    && instance.variables.get(&start) == instance.variables.get(&stop)
+            }),
             principal,
             filters: Mutex::new(Map::new()),
             next: std::sync::atomic::AtomicU64::new(1),
@@ -78,56 +86,71 @@ struct Listen<S> {
     qos: u8,
 }
 
+struct ReceiverId {
+    filter: Name,
+    receiver: u64,
+    peer: Peer,
+}
+
 impl<S: Send + Sync + 'static> ClientBinding for Session<S> {
-    fn compile(self: Arc<Self>, offer: &Offer<'_>) -> Result<Option<Selection>> {
+    fn compile(
+        self: Arc<Self>,
+        interface: &Interface,
+        path: &PreparedForm,
+    ) -> Result<Option<Arc<dyn ClientMapping>>> {
         use Operation::*;
         if !matches!(
-            scheme(offer.primary, offer.base_scheme),
-            Some("mqtt" | "mqtts")
-        ) || !matches!(
-            offer.primary.key.op,
+            path.key.op.primary(),
             ObserveProperty | SubscribeEvent | ObserveAllProperties | SubscribeAllEvents
         ) {
             return Ok(None);
         }
-        // This mapping delivers one-way messages. It cannot implement
-        // Event dataResponse without a second, correlated return channel.
-        let requires_reply = |item: &description::Interaction| {
-            matches!(
-                item.kind,
-                description::Affordance::Event {
-                    data_response: Some(_),
-                    ..
-                }
-            )
+        // A one-way topic cannot transport event handshakes or replies.
+        let needs_handshake = |item: &description::Interaction| match &item.kind {
+            description::Affordance::Event {
+                subscription,
+                data_response,
+                cancellation,
+                ..
+            } => subscription.is_some() || data_response.is_some() || cancellation.is_some(),
+            _ => false,
         };
-        if offer
-            .interface
-            .interaction(&offer.primary.key)
-            .is_some_and(requires_reply)
-            || (offer.primary.key.op == SubscribeAllEvents
-                && offer.interface.events.values().any(requires_reply))
+        if interface
+            .interaction(&path.key)
+            .is_some_and(needs_handshake)
+            || (path.key.op.primary() == SubscribeAllEvents
+                && interface.events.values().any(needs_handshake))
         {
             return Ok(None);
         }
-        let qos = parse_qos(&offer.primary.form.terms)?;
-        let mut controls = BTreeMap::new();
-        for (&op, choices) in offer.controls {
-            let Some(index) = choices
-                .iter()
-                .position(|p| p.form.href == offer.primary.form.href)
-            else {
-                return Ok(None);
-            };
-            controls.insert(op, index);
+        Ok(Some(self))
+    }
+}
+
+impl<S: Send + Sync + 'static> ClientMapping for Session<S> {
+    fn bind(
+        self: Arc<Self>,
+        instance: &Instance,
+        path: &PreparedForm,
+    ) -> Result<Option<ClientRoute>> {
+        if !matches!(scheme(instance, path), Some("mqtt" | "mqtts"))
+            || instance
+                .principal
+                .as_ref()
+                .is_some_and(|p| p != &self.principal)
+            || !self.serves(instance, path)?
+        {
+            return Ok(None);
         }
-        Ok(Some(Selection {
-            method: Arc::new(Listen {
-                broker: self.clone(),
-                qos,
-            }),
-            controls,
-        }))
+        let domain = self.interests.domain();
+        if path.key.op.is_control() {
+            return Ok(Some(ClientRoute::Control(self, domain)));
+        }
+        let qos = parse_qos(&instance.td.endpoint(&path.form).terms)?;
+        Ok(Some(ClientRoute::Start(
+            Arc::new(Listen { broker: self, qos }),
+            Some(domain),
+        )))
     }
 }
 
@@ -136,15 +159,6 @@ fn parse_qos(terms: &Map<Value>) -> Result<u8> {
 }
 
 impl<S: Send + Sync + 'static> ClientMethod for Listen<S> {
-    fn check_instance(
-        &self,
-        td: &ThingDescription,
-        primary: &PreparedForm,
-        controls: &BTreeMap<Operation, Arc<PreparedForm>>,
-    ) -> Result<()> {
-        todo!("verify endpoint, session identity and subscription options")
-    }
-
     fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>> {
         Box::pin(async move {
             let peer = Peer {
@@ -154,10 +168,15 @@ impl<S: Send + Sync + 'static> ClientMethod for Listen<S> {
             let grant = call.authorize(&peer)?;
             let (source, acknowledgement) = self
                 .broker
-                .subscribe(&call, request, peer, grant, self.qos)
+                .subscribe(&call, request, peer.clone(), grant, self.qos)
                 .await?;
             Ok(Started::Subscribed {
                 acknowledgement,
+                reference: Some(self.broker.interests.capture(ReceiverId {
+                    filter: source.filter.clone(),
+                    receiver: source.receiver,
+                    peer,
+                })),
                 source: Box::new(source),
             })
         })
@@ -173,6 +192,9 @@ struct Receiver<S> {
 }
 
 impl<S> Session<S> {
+    fn serves(&self, instance: &Instance, path: &PreparedForm) -> Result<bool> {
+        todo!("verify broker, credential association, routing and compatible subscription options")
+    }
     async fn subscribe(
         self: &Arc<Self>,
         call: &Exchange,
@@ -368,20 +390,25 @@ impl<S: Send + Sync + 'static> Source for Receiver<S> {
             std::task::Poll::Pending
         }))
     }
-    fn stop(
-        self: Box<Self>,
-        control: Option<Exchange>,
+}
+
+impl<S: Send + Sync> Control for Session<S> {
+    fn run(
+        &self,
+        call: Exchange,
+        reference: Continuation,
         input: Option<Value>,
-    ) -> BoxFuture<'static, Outcome<()>> {
+    ) -> BoxFuture<'_, Outcome<Controlled>> {
         Box::pin(async move {
-            if let Some(call) = control {
-                call.authorize(&Peer {
-                    principal: self.broker.principal.clone(),
-                    endpoint: call.target()?,
-                })?;
+            let original = self.interests.recover(reference)?;
+            // The original membership fixes the physical target even when
+            // the starting Form expanded URI variables at invocation time.
+            if input.is_some() {
+                return Err(Failure::Unsupported.into());
             }
-            self.broker.detach(&self.filter, self.receiver);
-            todo!("resolve local detach or await the last membership's UNSUBACK")
+            call.authorize(&original.peer)?;
+            self.detach(&original.filter, original.receiver);
+            Ok(Controlled::Stopped) // local detach, the session owns UNSUBACK
         })
     }
 }

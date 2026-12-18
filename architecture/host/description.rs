@@ -19,19 +19,22 @@ pub trait Discovery {
     fn list(&self, directory_or_next: Name) -> BoxFuture<'_, Result<Page>>;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edition {
     Td10,
     Td11,
 }
 
 /// Common source terms with original spelling, including nested extensions.
-/// The identity overlay owns the individual id, title, base and retrieval URI.
+/// The original tree has slots for identity and each Form's address and
+/// extension terms. Serialization fills those slots from the admitted TD.
+#[derive(PartialEq, Eq)]
 pub struct Vocabulary {
     pub root: Map<Value>,
     pub contexts: Map<Value>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Schema {
     pub terms: Map<Value>,
     pub alternatives: Vec<Schema>,
@@ -41,6 +44,7 @@ pub struct Schema {
     pub write_only: bool,
 }
 
+#[derive(PartialEq, Eq)]
 pub enum SecurityScheme {
     Scheme {
         scheme: Name,
@@ -50,12 +54,14 @@ pub enum SecurityScheme {
     OneOf(Vec<Name>),
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Link {
     pub href: Name,
     pub rel: Name,
     pub media_type: Option<Name>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct ExpectedResponse {
     pub media_type: Name,
     pub schema: Option<Name>,
@@ -63,8 +69,10 @@ pub struct ExpectedResponse {
     pub terms: Map<Value>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Form {
-    pub href: Name, // May be relative or templated until instance or call binding.
+    /// Index in document order. One Form can supply several operations.
+    pub index: usize,
     pub operations: Option<Vec<Operation>>,
     pub media_type: Name,
     pub coding: Option<Name>,
@@ -73,10 +81,17 @@ pub struct Form {
     pub scopes: Vec<Name>,
     pub response: ExpectedResponse,
     pub additional: Vec<ExpectedResponse>,
-    /// Protocol terms keyed by expanded IRI under this form's context.
-    pub terms: Map<Value>,
 }
 
+/// The entire Form extension vocabulary travels with the actual href.
+/// Each binding decides which values change the mapping or only the target.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub href: Name,
+    pub terms: Arc<Map<Value>>,
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Affordance {
     Property {
         schema: Schema,
@@ -97,6 +112,7 @@ pub enum Affordance {
     },
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Interaction {
     pub kind: Affordance,
     pub variables: Map<Schema>,
@@ -104,6 +120,7 @@ pub struct Interaction {
     pub terms: Map<Value>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Interface {
     pub edition: Edition,
     pub vocabulary: Vocabulary,
@@ -123,6 +140,16 @@ pub struct Interface {
 impl Interface {
     pub fn operations(&self) -> &BTreeMap<Key, Vec<Arc<Form>>> {
         &self.operations
+    }
+
+    pub fn declarations(&self) -> impl Iterator<Item = crate::FormOp<'_>> + Clone {
+        self.operations.iter().flat_map(|(key, forms)| {
+            forms.iter().map(move |form| crate::FormOp {
+                name: key.name.as_deref(),
+                op: key.op,
+                form: form.index,
+            })
+        })
     }
 
     pub fn interaction(&self, key: &Key) -> Option<&Interaction> {
@@ -198,7 +225,6 @@ impl Interface {
     }
 }
 
-/// Only these fields may vary in the fast path for a homogeneous fleet.
 /// All relative references are interpreted with this instance's base.
 #[derive(Clone)]
 pub struct Identity {
@@ -221,7 +247,8 @@ impl Identity {
 #[derive(Clone)]
 pub struct ThingDescription {
     pub(crate) interface: Arc<Interface>,
-    pub(crate) identity: Identity,
+    identity: Identity,
+    endpoints: Arc<[Endpoint]>,
 }
 
 impl ThingDescription {
@@ -232,18 +259,54 @@ impl ThingDescription {
         &self.identity
     }
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        todo!("serialize preserved terms, overlaying only the instance fields")
+        todo!("restore identity, all hrefs and scoped extension terms into preserved source slots")
     }
 
-    /// Share syntax and semantics by construction. A changed form, schema,
-    /// security choice or context needs fresh admission, even with the same model ID.
-    pub fn with_identity(&self, identity: Identity) -> Result<Self> {
-        validate_identity(&self.interface, &identity)?;
-        Ok(Self {
+    pub fn endpoints(&self) -> &[Endpoint] {
+        &self.endpoints
+    }
+    pub fn endpoint(&self, form: &Form) -> &Endpoint {
+        &self.endpoints[form.index]
+    }
+
+    /// Controlled fleet construction. Substituting an address still requires
+    /// validating the resulting complete document, including template scope.
+    pub fn specialize(&self, identity: Identity, endpoints: Arc<[Endpoint]>) -> Result<Self> {
+        if endpoints.len() != self.endpoints.len() {
+            return Err(Failure::InvalidDescription);
+        }
+        let td = Self {
             interface: self.interface.clone(),
             identity,
-        })
+            endpoints,
+        };
+        td.validate_instance()?;
+        Ok(td)
     }
+
+    fn validate_instance(&self) -> Result<()> {
+        validate_identity(&self.interface, &self.identity)?;
+        for (key, forms) in self.interface.operations() {
+            for form in forms {
+                validate_endpoint(self, key, self.endpoint(form))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Independently admitted descriptions can share structurally equal
+    /// semantics. Preserve every individual endpoint and the original identity.
+    pub(crate) fn share(&mut self, common: &Arc<Interface>) -> Result<()> {
+        if !Arc::ptr_eq(&self.interface, common) && self.interface != *common {
+            return Err(Failure::Conflict);
+        }
+        self.interface = common.clone();
+        Ok(())
+    }
+}
+
+fn validate_endpoint(td: &ThingDescription, key: &Key, endpoint: &Endpoint) -> Result<()> {
+    todo!("check href, variable declarations, context and extension grammar for this edition")
 }
 
 pub struct ThingModel {
@@ -258,6 +321,7 @@ impl ThingModel {
 }
 
 pub struct InstanceSpec {
+    pub identity: Option<Identity>,
     pub substitutions: Map<Value>,
     pub optional_affordances: Vec<Name>,
     pub communication: Vec<Map<Value>>,
@@ -295,19 +359,21 @@ impl Processor {
             instance.substitutions,
             instance.optional_affordances,
         )?;
-        let complete = complete(partial, instance.communication)?;
+        let complete = complete(partial, instance.identity, instance.communication)?;
         self.interpret(complete, None)
     }
 
     fn interpret(&self, root: Map<Value>, origin: Option<Name>) -> Result<ThingDescription> {
-        let (mut interface, identity) = self.project(root, origin)?;
+        let (mut interface, identity, endpoints) = self.project(root, origin)?;
         interface.index()?;
         validate_graph(&interface)?;
-        validate_identity(&interface, &identity)?;
-        Ok(ThingDescription {
+        let td = ThingDescription {
             interface: Arc::new(interface),
             identity,
-        })
+            endpoints,
+        };
+        td.validate_instance()?;
+        Ok(td)
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Map<Value>> {
@@ -317,7 +383,11 @@ impl Processor {
         todo!("strict JSON, duplicate keys, depth and numeric precision")
     }
 
-    fn project(&self, root: Map<Value>, origin: Option<Name>) -> Result<(Interface, Identity)> {
+    fn project(
+        &self,
+        root: Map<Value>,
+        origin: Option<Name>,
+    ) -> Result<(Interface, Identity, Arc<[Endpoint]>)> {
         todo!(
             "recognize edition and contexts, check all required terms and types, project every section and apply edition defaults including response media and success"
         )
@@ -342,8 +412,14 @@ fn specialize(
     todo!("retain required and selected affordances, substitute values, remove TM markers")
 }
 
-fn complete(partial: Map<Value>, communication: Vec<Map<Value>>) -> Result<Map<Value>> {
-    todo!("fill missing forms and security from publisher contributions or provisioning")
+fn complete(
+    partial: Map<Value>,
+    identity: Option<Identity>,
+    communication: Vec<Map<Value>>,
+) -> Result<Map<Value>> {
+    todo!(
+        "apply instance metadata and fill missing forms and security from publisher contributions or provisioning"
+    )
 }
 
 fn validate_graph(interface: &Interface) -> Result<()> {
@@ -382,7 +458,7 @@ fn validate_graph(interface: &Interface) -> Result<()> {
         }
     }
     todo!(
-        "check schema constraints, URI template declarations, presence and access flags on every affordance and cycles in all security definitions"
+        "check schema constraints, presence and access flags on every affordance and cycles in all security definitions"
     )
 }
 
