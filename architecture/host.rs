@@ -1,6 +1,7 @@
-//! Host library surface. A document, a prepared interface and a live Thing
+//! Runtime configuration with std. A document, a prepared interface and a live Thing
 //! are independently usable values with different owners.
-use crate::{ActionState, Effect, Failure, Operation};
+use crate::{ActionState, Failure, Operation};
+pub use crate::{Branch, Error, Outcome, ResponseId, Termination};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 pub mod binding;
@@ -9,6 +10,7 @@ pub mod data;
 pub mod description;
 pub mod preparation;
 pub mod producer;
+pub mod provisioning;
 pub mod runtime;
 
 pub use consumer::{ConsumedThing, Consumer, Invocation, Subscription};
@@ -101,7 +103,7 @@ impl Request {
 }
 
 /// Deployment inputs remain outside the TD. A caller can supply a TD alone.
-pub struct Instance {
+pub struct TargetConfig {
     pub td: ThingDescription,
     pub principal: Option<Name>,
     pub credential_set: Option<Name>,
@@ -110,7 +112,7 @@ pub struct Instance {
     pub variables: BTreeMap<usize, Map<Value>>,
 }
 
-impl From<ThingDescription> for Instance {
+impl From<ThingDescription> for TargetConfig {
     fn from(td: ThingDescription) -> Self {
         Self {
             td,
@@ -127,36 +129,18 @@ pub struct Options {
     pub deadline: std::time::Instant,
 }
 
-#[derive(Clone, Copy)]
-pub enum Branch {
-    Primary,
-    Additional { index: usize, success: bool },
-}
-
-/// A declared failure is a reply. A local failure may still have a known
-/// response branch and an uncertain remote effect.
+/// Even a declared error response is a reply. Retain its Form alongside
+/// the branch when passing it to the application.
 pub struct Reply {
-    pub branch: Branch,
+    pub response: ResponseId,
     pub value: Option<Value>,
 }
 
-pub struct Error {
-    pub cause: Failure,
-    pub effect: Effect,
-    pub branch: Option<Branch>,
+pub struct QueryResult {
+    pub reply: Reply,
+    /// A declared alternative can carry a diagnostic instead of a status.
+    pub status: Option<Status>,
 }
-
-impl From<Failure> for Error {
-    fn from(cause: Failure) -> Self {
-        Self {
-            cause,
-            effect: Effect::NotSent,
-            branch: None,
-        }
-    }
-}
-
-pub type Outcome<T> = std::result::Result<T, Error>;
 
 pub struct Status {
     pub state: ActionState,

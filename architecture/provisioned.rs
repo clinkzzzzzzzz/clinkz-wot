@@ -1,69 +1,83 @@
 //! A statically composed deployment. Provisioning projects the same admitted
 //! operations into flash or caller storage. No TD parser or heap on this path.
-use crate::{ActionState, Effect, Failure, FormOp, Operation, Role, linked};
+use crate::{
+    ActionState, Error, Failure, FormOp, Operation, Outcome, ResponseId, Role, Termination, linked,
+};
 use core::task::{Context, Poll};
 
-pub struct Route<C> {
-    pub declaration: FormOp<'static>,
-    pub code: C, // projected binding instructions, schema checks and credential references
+/// A trusted projection of one admitted description. The generator emits
+/// both slices together. Runtime checks cannot authenticate a supplied image.
+pub struct Image<'a, C> {
+    pub role: Role,
+    pub declarations: &'a [FormOp<'a>],
+    pub routes: &'a [Route<'a, C>],
 }
 
-// The declarations come from the complete admitted TD. The image generator
-// may perform this check off-device and discard the declaration list.
-fn qualify<'d, C>(
-    role: Role,
-    declared: impl Iterator<Item = FormOp<'d>> + Clone,
-    routes: &[Route<C>],
-    supports: impl Fn(&Route<C>) -> bool,
-    connects: impl Fn(&C, &C) -> bool,
-) -> Result<(), Failure> {
-    for operation in declared.clone() {
-        if !routes
-            .iter()
-            .any(|r| r.declaration.covers(&operation, role))
-        {
+pub struct Route<'a, C> {
+    pub declaration: FormOp<'a>,
+    pub continues: bool,
+    pub code: C,
+}
+
+impl<C> Image<'_, C> {
+    pub fn qualify(
+        &self,
+        role: Role,
+        supports: impl Fn(&Route<'_, C>) -> bool,
+        connects: impl Fn(&C, &C) -> bool,
+    ) -> Result<(), Failure> {
+        if role != self.role {
             return Err(Failure::Unsupported);
         }
-    }
-    for (i, route) in routes.iter().enumerate() {
-        if !declared.clone().any(|op| op == route.declaration) || !supports(route) {
+        let declared = self.declarations.iter().copied();
+        let routes = self.routes;
+        for operation in declared.clone() {
+            if !routes
+                .iter()
+                .any(|r| r.declaration.covers(&operation, role))
+            {
+                return Err(Failure::Unsupported);
+            }
+        }
+        for (i, route) in routes.iter().enumerate() {
+            if !declared.clone().any(|op| op == route.declaration) || !supports(route) {
+                return Err(Failure::Unsupported);
+            }
+            // Provision exactly one selected Consumer route per operation.
+            if routes[..i]
+                .iter()
+                .any(|r| r.declaration.covers(&route.declaration, role))
+            {
+                return Err(Failure::Conflict);
+            }
+        }
+        if !linked(
+            routes.iter(),
+            |r| r.declaration,
+            |r| r.continues,
+            |a, b| connects(&a.code, &b.code),
+        ) {
             return Err(Failure::Unsupported);
         }
-        // Provision exactly one selected Consumer route per operation.
-        if routes[..i]
-            .iter()
-            .any(|r| r.declaration.covers(&route.declaration, role))
-        {
-            return Err(Failure::Conflict);
-        }
+        Ok(())
     }
-    if !linked(
-        routes.iter(),
-        |r| r.declaration,
-        |a, b| connects(&a.code, &b.code),
-    ) {
-        return Err(Failure::Unsupported);
-    }
-    Ok(())
 }
 
 pub struct Instance<'a, B: Client> {
     client: &'a B,
-    routes: &'a [Route<B::Code>],
+    routes: &'a [Route<'a, B::Code>],
     peer: B::Peer,
 }
 
 impl<'a, B: Client> Instance<'a, B> {
-    pub fn provision<'d>(
-        declared: impl Iterator<Item = FormOp<'d>> + Clone,
-        routes: &'a [Route<B::Code>],
+    pub fn provision(
+        image: Image<'a, B::Code>,
         client: &'a B,
         peer: B::Peer,
     ) -> Result<Self, Failure> {
-        qualify(
+        let routes = image.routes;
+        image.qualify(
             Role::Consumer,
-            declared,
-            routes,
             |r| client.supports(&peer, r),
             |a, b| client.connects(&peer, a, b),
         )?;
@@ -74,7 +88,7 @@ impl<'a, B: Client> Instance<'a, B> {
         })
     }
 
-    fn route(&self, name: Option<&str>, op: Operation) -> Result<&Route<B::Code>, Failure> {
+    fn route(&self, name: Option<&str>, op: Operation) -> Result<&Route<'a, B::Code>, Failure> {
         self.routes
             .iter()
             .find(|r| r.declaration.name == name && r.declaration.op == op)
@@ -91,14 +105,19 @@ pub struct Buffers<'a> {
 pub enum Update {
     Reply {
         bytes: usize,
-        effect: Effect,
+        response: ResponseId,
+    },
+    Stopped {
+        state: Termination,
+        response: Option<ResponseId>,
     },
     Action {
+        response: ResponseId,
         state: ActionState,
         bytes: usize,
     },
     Notification {
-        member: &'static str,
+        member: usize, // image member index
         bytes: usize,
         reply_required: bool,
     },
@@ -108,11 +127,13 @@ pub enum Update {
 /// Drop detaches the caller. Any unfinished deregistration must fit in the
 /// driver's own reserved storage and cannot retain the borrowed buffers.
 pub trait Exchange {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Update, Failure>>;
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Update>>;
     fn output(&self) -> &[u8];
-    fn respond(&mut self, data: &[u8]) -> Result<(), Failure>;
+    fn respond(&mut self, data: &[u8]) -> Outcome<()>;
 }
 
+/// The target adapter executes the generated schema and security checks
+/// before dispatch and before exposing output. The driver owns progress.
 pub trait Client {
     type Code;
     type Peer;
@@ -120,28 +141,23 @@ pub trait Client {
     where
         Self: 'a;
 
-    fn supports(&self, peer: &Self::Peer, route: &Route<Self::Code>) -> bool;
+    fn supports(&self, peer: &Self::Peer, route: &Route<'_, Self::Code>) -> bool;
     fn connects(&self, peer: &Self::Peer, start: &Self::Code, control: &Self::Code) -> bool;
 
     /// A statically composed adapter can route a control to another binding
     /// using the original work's typed continuation and its selected code.
-    fn control(
-        &self,
-        work: &mut Self::Work<'_>,
-        code: &Self::Code,
-        input: &[u8],
-    ) -> Result<(), Failure>;
+    fn control(&self, work: &mut Self::Work<'_>, code: &Self::Code, input: &[u8]) -> Outcome<()>;
     fn start<'a>(
         &'a self,
         peer: &'a Self::Peer,
         code: &'a Self::Code,
         buffers: Buffers<'a>,
-    ) -> Result<Self::Work<'a>, Failure>;
+    ) -> Outcome<Self::Work<'a>>;
 }
 
 pub struct Interaction<'a, B: Client + 'a> {
     instance: &'a Instance<'a, B>,
-    original: &'a Route<B::Code>,
+    original: &'a Route<'a, B::Code>,
     work: B::Work<'a>,
 }
 
@@ -151,11 +167,11 @@ impl<'a, B: Client> Interaction<'a, B> {
         name: Option<&str>,
         op: Operation,
         buffers: Buffers<'a>,
-    ) -> Result<Self, Failure> {
+    ) -> Outcome<Self> {
         if op.is_control() {
-            return Err(Failure::Unsupported);
+            return Err(Error::before(Failure::Unsupported));
         }
-        let original = instance.route(name, op)?;
+        let original = instance.route(name, op).map_err(Error::before)?;
         let work = instance
             .client
             .start(&instance.peer, &original.code, buffers)?;
@@ -166,7 +182,7 @@ impl<'a, B: Client> Interaction<'a, B> {
         })
     }
 
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Update, Failure>> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Update>> {
         self.work.poll(cx)
     }
 
@@ -174,17 +190,20 @@ impl<'a, B: Client> Interaction<'a, B> {
         self.work.output()
     }
 
-    pub fn control(&mut self, op: Operation, input: &[u8]) -> Result<(), Failure> {
+    pub fn control(&mut self, op: Operation, input: &[u8]) -> Outcome<()> {
         if !self.original.declaration.op.controls().contains(&op) {
-            return Err(Failure::Unsupported);
+            return Err(Error::before(Failure::Unsupported));
         }
-        let control = self.instance.route(self.original.declaration.name, op)?;
+        let control = self
+            .instance
+            .route(self.original.declaration.name, op)
+            .map_err(Error::before)?;
         self.instance
             .client
             .control(&mut self.work, &control.code, input)
     }
 
-    pub fn respond(&mut self, data: &[u8]) -> Result<(), Failure> {
+    pub fn respond(&mut self, data: &[u8]) -> Outcome<()> {
         self.work.respond(data)
     }
 }
@@ -204,10 +223,10 @@ pub trait Server {
     type Peer;
     type Reply;
     type Continuation;
-    fn supports(&self, route: &Route<Self::Code>) -> bool;
+    fn supports(&self, route: &Route<'_, Self::Code>) -> bool;
     fn connects(&self, start: &Self::Code, control: &Self::Code) -> bool;
     /// Own all route reservations or roll back on failure. Drop withdraws.
-    fn mount(&mut self, routes: &[Route<Self::Code>]) -> Result<(), Failure>;
+    fn mount(&mut self, routes: &[Route<'_, Self::Code>]) -> Result<(), Failure>;
 
     /// Authenticate, authorize, resolve any original continuation and validate
     /// the input under this exposure before yielding the request.
@@ -220,9 +239,10 @@ pub trait Server {
         &mut self,
         original: Self::Reply,
         code: &Self::Code,
+        response: ResponseId,
         value: &[u8],
-    ) -> Result<(), Failure>;
-    fn publish(&mut self, code: &Self::Code, member: &str, value: &[u8]) -> Result<(), Failure>;
+    ) -> Outcome<()>;
+    fn publish(&mut self, code: &Self::Code, member: &str, value: &[u8]) -> Outcome<()>;
 }
 
 pub trait Behavior<P, T> {
@@ -232,8 +252,7 @@ pub trait Behavior<P, T> {
         &mut self,
         peer: P,
         continuation: Option<T>,
-        name: Option<&str>,
-        op: Operation,
+        path: FormOp<'_>,
         input: &[u8],
     ) -> Result<Self::Work, Failure>;
     fn poll(
@@ -241,10 +260,16 @@ pub trait Behavior<P, T> {
         work: &mut Self::Work,
         cx: &mut Context<'_>,
         output: &mut [u8],
-    ) -> Poll<Result<usize, Failure>>;
+    ) -> Poll<Result<(ResponseId, usize), Failure>>;
 }
 
-// Slots belong to exactly one publication. On withdrawal Rust drops work
+pub enum IngressError {
+    Rejected(Failure),
+    Handler(Failure),
+    Delivery { selected: ResponseId, error: Error },
+}
+
+// Slots belong to exactly one exposure. On withdrawal Rust drops work
 // and original reply paths before releasing the server and its reservations.
 struct Pending<W, R> {
     route: usize,
@@ -254,25 +279,23 @@ struct Pending<W, R> {
 
 pub struct Exposure<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> {
     pending: [Option<Pending<A::Work, S::Reply>>; N],
-    routes: &'a [Route<S::Code>],
+    routes: &'a [Route<'a, S::Code>],
     server: S,
     application: A,
 }
 
 impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Exposure<'a, S, A, N> {
-    pub fn provision<'d>(
-        declared: impl Iterator<Item = FormOp<'d>> + Clone,
-        routes: &'a [Route<S::Code>],
+    pub fn provision(
+        image: Image<'a, S::Code>,
         mut server: S,
         application: A,
     ) -> Result<Self, Failure> {
         if N == 0 {
             return Err(Failure::Capacity);
         }
-        qualify(
+        let routes = image.routes;
+        image.qualify(
             Role::Producer,
-            declared,
-            routes,
             |r| server.supports(r) && application.supports(r.declaration),
             |a, b| server.connects(a, b),
         )?;
@@ -285,21 +308,28 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         })
     }
 
-    pub fn accept(&mut self, cx: &mut Context<'_>, input: &mut [u8]) -> Poll<Result<(), Failure>> {
+    pub fn accept(
+        &mut self,
+        cx: &mut Context<'_>,
+        input: &mut [u8],
+    ) -> Poll<Result<(), IngressError>> {
         let slot = self
             .pending
             .iter_mut()
             .find(|s| s.is_none())
-            .ok_or(Failure::Capacity)?;
-        let request = core::task::ready!(self.server.poll_request(cx, input))?;
+            .ok_or(IngressError::Rejected(Failure::Capacity))?;
+        let request = core::task::ready!(self.server.poll_request(cx, input))
+            .map_err(IngressError::Rejected)?;
         let operation = self.routes[request.route].declaration;
-        let work = self.application.begin(
-            request.peer,
-            request.continuation,
-            operation.name,
-            operation.op,
-            &input[..request.len],
-        )?;
+        let work = self
+            .application
+            .begin(
+                request.peer,
+                request.continuation,
+                operation,
+                &input[..request.len],
+            )
+            .map_err(IngressError::Handler)?;
         *slot = Some(Pending {
             route: request.route,
             work,
@@ -313,16 +343,22 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         &mut self,
         cx: &mut Context<'_>,
         output: &mut [u8],
-    ) -> Poll<Result<(), Failure>> {
+    ) -> Poll<Result<(), IngressError>> {
         for slot in &mut self.pending {
             let Some(request) = slot else { continue };
             if let Poll::Ready(result) = self.application.poll(&mut request.work, cx, output) {
                 let done = slot.take().unwrap();
-                return Poll::Ready(self.server.reply(
-                    done.reply,
-                    &self.routes[done.route].code,
-                    &output[..result?],
-                ));
+                let (selected, len) = result.map_err(IngressError::Handler)?;
+                return Poll::Ready(
+                    self.server
+                        .reply(
+                            done.reply,
+                            &self.routes[done.route].code,
+                            selected,
+                            &output[..len],
+                        )
+                        .map_err(|error| IngressError::Delivery { selected, error }),
+                );
             }
         }
         Poll::Pending
@@ -334,7 +370,7 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         member: &str,
         event: bool,
         value: &[u8],
-        mut report: impl FnMut(FormOp<'_>, Result<(), Failure>),
+        mut report: impl FnMut(FormOp<'_>, Outcome<()>),
     ) -> Result<(), Failure> {
         let mut found = false;
         for route in self.routes {

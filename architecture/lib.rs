@@ -1,11 +1,11 @@
 //! Exploratory Rust architecture for the Engine. No protocol or runtime implementation.
-//! The operation vocabulary and lifetime rules apply to both deployment models.
-#![cfg_attr(target_os = "none", no_std)]
+//! Shared WoT operations, coverage rules and evidence need only core.
+#![cfg_attr(provisioned_only, no_std)]
 #![forbid(unsafe_code)]
 
-pub mod device;
-#[cfg(not(target_os = "none"))]
+#[cfg(not(provisioned_only))]
 pub mod host;
+pub mod provisioned;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -110,11 +110,12 @@ impl FormOp<'_> {
     }
 }
 
-/// Check relationships against the actual selected routes. Every primary
-/// must have each declared kind of control. Every control needs an origin.
+/// Each control needs a compatible origin. A terminal route never issues
+/// a continuation. Other routes must support the declared controls.
 pub fn linked<'a, T: 'a>(
     routes: impl Iterator<Item = &'a T> + Clone,
     operation: impl Fn(&'a T) -> FormOp<'a>,
+    continues: impl Fn(&T) -> bool,
     connects: impl Fn(&T, &T) -> bool,
 ) -> bool {
     routes.clone().all(|route| {
@@ -127,20 +128,92 @@ pub fn linked<'a, T: 'a>(
             })
         };
         if current.op.is_control() {
-            related(current.op.primary()).any(|start| connects(start, route))
+            related(current.op.primary()).any(|start| continues(start) && connects(start, route))
         } else {
-            current.op.controls().iter().all(|&op| {
-                related(op).next().is_none() || related(op).any(|control| connects(route, control))
-            })
+            !continues(route)
+                || current.op.controls().iter().all(|&op| {
+                    related(op).next().is_none()
+                        || related(op).any(|control| connects(route, control))
+                })
         }
     })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    NotSent,
-    Unknown,
+/// Evidence about handoff of this operation to the binding's delivery
+/// service or the application handler. It says nothing about business effects.
+pub enum Dispatch {
+    Excluded,
+    Possible,
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branch {
+    Primary,
+    Additional { index: usize, success: bool },
+}
+
+/// Coordinates within the original TD. An additional index is Form-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseId {
+    pub form: usize,
+    pub branch: Branch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub cause: Failure,
+    pub dispatch: Dispatch,
+    pub response: Option<ResponseId>,
+}
+
+impl Error {
+    pub fn before(cause: Failure) -> Self {
+        Self {
+            cause,
+            dispatch: Dispatch::Excluded,
+            response: None,
+        }
+    }
+
+    pub fn uncertain(cause: Failure) -> Self {
+        Self {
+            cause,
+            dispatch: Dispatch::Possible,
+            response: None,
+        }
+    }
+
+    pub fn accepted(cause: Failure) -> Self {
+        Self {
+            cause,
+            dispatch: Dispatch::Accepted,
+            response: None,
+        }
+    }
+}
+
+impl ResponseId {
+    pub fn failed(self, cause: Failure) -> Error {
+        Error {
+            response: Some(self),
+            ..Error::accepted(cause)
+        }
+    }
+}
+
+pub type Outcome<T> = core::result::Result<T, Error>;
+
+/// What the binding knows about this receiver and its backing subscription.
+/// An interrupted stop may leave the original control available for resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    Receiving,
+    Detached,
+    Pending,
     Confirmed,
+    Uncertain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

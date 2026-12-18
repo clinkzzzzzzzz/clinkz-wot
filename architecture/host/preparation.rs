@@ -14,26 +14,21 @@ struct Candidate<M: ?Sized> {
 pub struct PreparedConsumer {
     pub(crate) deployment: Arc<Deployment>,
     interface: Arc<Interface>,
-    candidates: BTreeMap<Key, Vec<Candidate<dyn ClientMapping>>>,
+    candidates: BTreeMap<Key, Vec<Candidate<dyn ClientBinding>>>,
+    controls: BTreeMap<Key, Vec<Arc<PreparedForm>>>,
 }
 
 pub(crate) struct Method {
     pub primary: Arc<PreparedForm>,
-    pub controls: BTreeMap<Operation, BoundControl>,
+    pub controls: BTreeMap<Operation, Arc<PreparedForm>>,
     pub client: Arc<dyn ClientMethod>,
-}
-
-#[derive(Clone)]
-pub(crate) struct BoundControl {
-    pub path: Arc<PreparedForm>,
-    pub method: Arc<dyn Control>,
 }
 
 pub struct PreparedProducer {
     pub(crate) deployment: Arc<Deployment>,
     interface: Arc<Interface>,
     // Each advertised operation/Form pair has its own list of publishers.
-    candidates: Vec<Vec<Candidate<dyn ServerMapping>>>,
+    candidates: Vec<Vec<Candidate<dyn ServerBinding>>>,
 }
 
 impl PreparedForm {
@@ -46,7 +41,7 @@ impl PreparedForm {
     }
 }
 
-impl Instance {
+impl TargetConfig {
     fn qualify(&mut self, interface: &Arc<Interface>) -> Result<()> {
         self.td.share(interface)?;
         for (&index, variables) in &self.variables {
@@ -65,44 +60,28 @@ impl Instance {
 }
 
 impl Preparation {
-    fn path(
-        &self,
-        td: &Interface,
-        key: &Key,
-        form: &Arc<Form>,
-    ) -> Result<Option<Arc<PreparedForm>>> {
-        let security = td.requirements(form).to_vec();
-        let representation = |media: &Name| {
-            self.codecs
+    fn path(&self, td: &Interface, key: &Key, form: &Arc<Form>) -> Arc<PreparedForm> {
+        let representation = |media: &Name| Representation {
+            media_type: media.clone(),
+            coding: form.coding.clone(),
+            codec: self
+                .codecs
                 .iter()
                 .find(|c| c.supports(media, form.coding.as_deref()))
-                .map(|codec| Representation {
-                    media_type: media.clone(),
-                    codec: codec.clone(),
-                })
+                .cloned(),
         };
-        let Some(request) = representation(&form.media_type) else {
-            return Ok(None);
-        };
-        let Some(primary) = representation(&form.response.media_type) else {
-            return Ok(None);
-        };
-        let Some(additional) = form
-            .additional
-            .iter()
-            .map(|r| representation(&r.media_type))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(PreparedForm {
+        Arc::new(PreparedForm {
             key: key.clone(),
             form: form.clone(),
-            security,
-            request,
-            primary,
-            additional,
-        })))
+            security: td.requirements(form).to_vec(),
+            request: representation(&form.media_type),
+            primary: representation(&form.response.media_type),
+            additional: form
+                .additional
+                .iter()
+                .map(|r| representation(&r.media_type))
+                .collect(),
+        })
     }
 }
 
@@ -110,14 +89,19 @@ impl Consumer {
     pub fn prepare(&self, td: &ThingDescription) -> Result<PreparedConsumer> {
         let interface = td.interface();
         let mut candidates = BTreeMap::new();
+        let mut controls = BTreeMap::new();
         for (key, forms) in interface.operations() {
+            let paths = forms
+                .iter()
+                .map(|f| self.preparation.path(interface, key, f));
+            if key.op.is_control() {
+                controls.insert(key.clone(), paths.collect());
+                continue;
+            }
             let mut choices = vec![];
-            for form in forms {
-                let Some(path) = self.preparation.path(interface, key, form)? else {
-                    continue;
-                };
-                for binding in &self.bindings {
-                    if let Some(mapping) = binding.clone().compile(interface, &path)? {
+            for path in paths {
+                for compile in &self.bindings {
+                    if let Some(mapping) = compile(interface, &path)? {
                         choices.push(Candidate {
                             path: path.clone(),
                             mapping,
@@ -134,67 +118,43 @@ impl Consumer {
             deployment: self.preparation.deployment.clone(),
             interface: td.interface.clone(),
             candidates,
+            controls,
         })
     }
 }
 
 impl PreparedConsumer {
-    pub(crate) fn select(&self, instance: &mut Instance) -> Result<BTreeMap<Key, Method>> {
+    pub(crate) fn select(&self, instance: &mut TargetConfig) -> Result<BTreeMap<Key, Method>> {
         instance.qualify(&self.interface)?;
         let mut methods = BTreeMap::new();
+        let security = &self.deployment.security;
         for (key, choices) in &self.candidates {
-            if key.op.is_control() {
-                continue;
-            }
-            // Preserve TD and binding order, but commit only after every
-            // declared control can address this particular primary.
+            // A terminal-only route cannot be the sole witness for a TD
+            // that also declares controls. Try the next compatible start.
             'primary: for candidate in choices {
                 let primary = &candidate.path;
-                if !self
-                    .deployment
-                    .security
-                    .supports(Role::Consumer, instance, primary)?
-                {
+                if !security.supports(Role::Consumer, instance, primary)? {
                     continue;
                 }
-                let Some(ClientRoute::Start(client, domain)) =
-                    candidate.mapping.clone().bind(instance, primary)?
-                else {
+                let Some(client) = candidate.mapping.clone().bind(instance, primary)? else {
                     continue;
                 };
                 let mut controls = BTreeMap::new();
                 for &op in key.op.controls() {
-                    let Some(alternatives) = self.candidates.get(&key.related(op)) else {
+                    let Some(alternatives) = self.controls.get(&key.related(op)) else {
                         continue;
                     };
-                    let Some(origin) = &domain else {
-                        continue 'primary;
-                    };
-                    let mut selected = None;
-                    for alternative in alternatives {
-                        let path = &alternative.path;
-                        if !self
-                            .deployment
-                            .security
-                            .supports(Role::Consumer, instance, path)?
+                    for path in alternatives {
+                        if security.supports(Role::Consumer, instance, path)?
+                            && client.supports_control(instance, primary, path)?
                         {
-                            continue;
-                        }
-                        if let Some(ClientRoute::Control(method, target)) =
-                            alternative.mapping.clone().bind(instance, path)?
-                            && origin.connects(&target, instance, primary, path)
-                        {
-                            selected = Some(BoundControl {
-                                path: path.clone(),
-                                method,
-                            });
+                            controls.insert(op, path.clone());
                             break;
                         }
                     }
-                    let Some(control) = selected else {
+                    if !controls.contains_key(&op) {
                         continue 'primary;
-                    };
-                    controls.insert(op, control);
+                    }
                 }
                 methods.insert(
                     key.clone(),
@@ -210,13 +170,8 @@ impl PreparedConsumer {
                 return Err(Failure::Unsupported);
             }
         }
-        // A standalone control cannot silently disappear.
-        if methods
-            .values()
-            .map(|m| 1 + m.controls.len())
-            .sum::<usize>()
-            != self.candidates.len()
-        {
+        // A control without its originating operation is unusable here.
+        if methods.values().map(|m| m.controls.len()).sum::<usize>() != self.controls.len() {
             return Err(Failure::Unsupported);
         }
         Ok(methods)
@@ -228,13 +183,10 @@ impl Producer {
         let mut candidates = vec![];
         for (key, forms) in td.interface().operations() {
             for form in forms {
-                let path = self
-                    .preparation
-                    .path(td.interface(), key, form)?
-                    .ok_or(Failure::Unsupported)?;
+                let path = self.preparation.path(td.interface(), key, form);
                 let mut choices = vec![];
-                for binding in &self.bindings {
-                    if let Some(mapping) = binding.compile(td.interface(), &path)? {
+                for compile in &self.bindings {
+                    if let Some(mapping) = compile(td.interface(), &path)? {
                         choices.push(Candidate {
                             path: path.clone(),
                             mapping,
@@ -258,11 +210,11 @@ impl Producer {
 #[derive(Clone)]
 pub(crate) struct Route {
     pub path: Arc<PreparedForm>,
-    pub server: ServerRoute,
+    pub server: Arc<dyn ServerMethod>,
 }
 
 impl PreparedProducer {
-    pub(crate) fn select(&self, instance: &mut Instance) -> Result<Vec<Route>> {
+    pub(crate) fn select(&self, instance: &mut TargetConfig) -> Result<Vec<Route>> {
         instance.qualify(&self.interface)?;
         let mut groups = BTreeMap::<Key, Vec<Vec<Route>>>::new();
         for publishers in &self.candidates {
@@ -300,7 +252,7 @@ impl PreparedProducer {
 
 // Only ambiguous publishers introduce additional combinations. Keep one
 // assignment in memory, with no recursion proportional to the TD size.
-fn assign(instance: &Instance, choices: &[Vec<Route>]) -> Result<Vec<Route>> {
+fn assign(instance: &TargetConfig, choices: &[Vec<Route>]) -> Result<Vec<Route>> {
     let mut indices = vec![0; choices.len()];
     loop {
         let selected = choices
@@ -310,8 +262,11 @@ fn assign(instance: &Instance, choices: &[Vec<Route>]) -> Result<Vec<Route>> {
         if linked(
             selected.clone(),
             |r: &Route| r.path.declaration(),
-            |start, control| match (&start.server.domain, &control.server.domain) {
-                (Some(a), Some(b)) => a.connects(b, instance, &start.path, &control.path),
+            |r| r.server.continues(),
+            |start, control| match (start.server.resolver(), control.server.resolver()) {
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(&a, &b) && a.connects(instance, &start.path, &control.path)
+                }
                 _ => false,
             },
         ) {

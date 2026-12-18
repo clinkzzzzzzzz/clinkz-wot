@@ -2,10 +2,9 @@ use super::binding::*;
 use super::description::{Interface, ThingDescription};
 use super::*;
 use std::sync::{
-    Mutex,
+    Weak,
     atomic::{AtomicBool, Ordering},
 };
-
 /// An authenticated inbound principal or the application's outbound identity.
 #[derive(Clone)]
 pub struct Peer {
@@ -27,12 +26,12 @@ pub trait Security: Send + Sync {
     /// Qualify the actual endpoint and credential association. A Consumer
     /// needs one supported conjunction. Publishers honor the full formula.
     /// Eligibility grants no permission to send, handle or disclose.
-    fn supports(&self, role: Role, instance: &Instance, path: &PreparedForm) -> Result<bool>;
+    fn supports(&self, role: Role, instance: &TargetConfig, path: &PreparedForm) -> Result<bool>;
     fn authorize(
         &self,
         purpose: Purpose,
-        registration: RegistrationId,
-        instance: &Instance,
+        origin: Origin,
+        instance: &TargetConfig,
         path: &PreparedForm,
         peer: &Peer,
     ) -> Result<Grant>;
@@ -40,12 +39,10 @@ pub trait Security: Send + Sync {
 
 pub struct Builder {
     preparation: Arc<Preparation>,
-    clients: Vec<Arc<dyn ClientBinding>>,
-    servers: Vec<Arc<dyn ServerBinding>>,
-    managed: Vec<(Box<dyn Facility>, Arc<dyn Executor>)>,
+    clients: Vec<Arc<Compiler<dyn ClientBinding>>>,
+    servers: Vec<Arc<Compiler<dyn ServerBinding>>>,
 }
 
-/// Only role preparation needs to discover codecs.
 pub(crate) struct Preparation {
     pub deployment: Arc<Deployment>,
     pub codecs: Vec<Arc<dyn Codec>>,
@@ -55,52 +52,47 @@ impl Builder {
     pub fn new(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Self {
         let deployment = Arc::new(Deployment {
             security,
-            draining: AtomicBool::new(false),
-            lifetime: Lifetime::default(),
+            closed: AtomicBool::new(false),
         });
         Self {
             preparation: Arc::new(Preparation { deployment, codecs }),
             clients: vec![],
             servers: vec![],
-            managed: vec![],
         }
     }
 
-    /// Direct bindings own their progress or use an externally managed SDK.
-    pub fn client(mut self, client: impl ClientBinding + 'static) -> Self {
-        self.clients.push(Arc::new(client));
-        self
+    pub fn client(self, client: impl ClientBinding + 'static) -> Self {
+        let shared = Arc::new(client);
+        self.client_compiler(move |_, _| Ok(Some(shared.clone())))
     }
-    pub fn server(mut self, server: impl ServerBinding + 'static) -> Self {
-        self.servers.push(Arc::new(server));
-        self
-    }
-    pub fn manage(
+    pub fn client_compiler(
         mut self,
-        facility: impl Facility + 'static,
-        executor: Arc<dyn Executor>,
+        compile: impl Fn(&Interface, &PreparedForm) -> Result<Option<Arc<dyn ClientBinding>>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        self.managed.push((Box::new(facility), executor));
+        self.clients.push(Arc::new(compile));
         self
     }
 
-    pub async fn start(mut self) -> std::result::Result<Servient, StartError> {
-        let mut cleanup = Shutdown::default();
-        for (facility, executor) in self.managed {
-            cleanup.pending.push(facility);
-            let current = cleanup.pending.last_mut().unwrap();
-            match current.start(executor).await {
-                Ok(bindings) => {
-                    self.clients.extend(bindings.client);
-                    self.servers.extend(bindings.server);
-                }
-                Err(cause) => {
-                    drop((self.clients, self.servers));
-                    let incomplete = cleanup.finish().await.err().map(|error| (error, cleanup));
-                    return Err(StartError { cause, incomplete });
-                }
-            }
-        }
+    pub fn server(self, server: impl ServerBinding + 'static) -> Self {
+        let shared = Arc::new(server);
+        self.server_compiler(move |_, _| Ok(Some(shared.clone())))
+    }
+    pub fn server_compiler(
+        mut self,
+        compile: impl Fn(&Interface, &PreparedForm) -> Result<Option<Arc<dyn ServerBinding>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.servers.push(Arc::new(compile));
+        self
+    }
+
+    /// Existing SDKs keep their own progress and shutdown arrangements.
+    pub fn build(self) -> Servient {
         let consumer = (!self.clients.is_empty()).then(|| Consumer {
             preparation: self.preparation.clone(),
             bindings: self.clients,
@@ -109,24 +101,80 @@ impl Builder {
             preparation: self.preparation.clone(),
             bindings: self.servers,
         });
-        Ok(Servient {
+        Servient {
             deployment: self.preparation.deployment.clone(),
             consumer,
             producer,
-            cleanup,
-        })
+            cleanup: Shutdown::default(),
+        }
     }
+
+    pub fn supervise(self, services: Vec<Box<dyn Managed>>) -> Startup {
+        Startup {
+            builder: Some(self),
+            services,
+            cleanup: Shutdown::default(),
+        }
+    }
+}
+
+/// Optional deployment integration. A service brings its own execution
+/// facilities. Construction is inert. Record partial resources before awaiting
+/// readiness and install only usable adapters into the supplied builder.
+pub trait Managed: Send + Sync {
+    fn start(&mut self, builder: Builder) -> BoxFuture<'_, Result<Builder>>;
+    /// Signal closure synchronously, including after partial start. Native
+    /// cleanup must survive observer Drop while the external runtime progresses.
+    fn close(&self);
+    /// Resume after interruption or failure. Success means resources released
+    /// even when callers retain inert client handles.
+    fn join(&mut self) -> BoxFuture<'_, Result<()>>;
+}
+
+pub struct Startup {
+    builder: Option<Builder>,
+    services: Vec<Box<dyn Managed>>,
+    cleanup: Shutdown,
 }
 
 pub struct StartError {
     pub cause: Failure,
-    /// Retry finish before reusing resources whose release is uncertain.
-    pub incomplete: Option<(Failure, Shutdown)>,
+    pub rollback: Option<Failure>,
+}
+
+impl Startup {
+    /// One attempt. Cancelling the future keeps the partially started service
+    /// here. The caller can still await rollback, or Drop to request closure.
+    pub async fn start(&mut self) -> std::result::Result<Servient, StartError> {
+        let mut builder = self.builder.take().ok_or(StartError {
+            cause: Failure::Conflict,
+            rollback: None,
+        })?;
+        for service in std::mem::take(&mut self.services) {
+            self.cleanup.pending.push(service);
+            let current = self.cleanup.pending.last_mut().unwrap();
+            builder = match current.start(builder).await {
+                Ok(ready) => ready,
+                Err(cause) => {
+                    let rollback = self.cleanup.finish().await.err();
+                    return Err(StartError { cause, rollback });
+                }
+            };
+        }
+        let mut servient = builder.build();
+        servient.cleanup = std::mem::take(&mut self.cleanup);
+        Ok(servient)
+    }
+
+    pub async fn rollback(&mut self) -> Result<()> {
+        self.builder = None;
+        self.cleanup.finish().await
+    }
 }
 
 #[derive(Default)]
-pub struct Shutdown {
-    pending: Vec<Box<dyn Facility>>,
+struct Shutdown {
+    pending: Vec<Box<dyn Managed>>,
     closing: bool,
 }
 
@@ -134,13 +182,13 @@ impl Shutdown {
     fn close(&mut self) {
         if !self.closing {
             self.closing = true;
-            for facility in self.pending.iter().rev() {
-                facility.close();
+            for service in self.pending.iter().rev() {
+                service.close();
             }
         }
     }
 
-    pub async fn finish(&mut self) -> Result<()> {
+    async fn finish(&mut self) -> Result<()> {
         self.close();
         let mut result = Ok(());
         for i in (0..self.pending.len()).rev() {
@@ -176,17 +224,12 @@ impl Servient {
         self.producer.as_ref()
     }
 
-    /// Proposed graceful path. Existing handles can still stop and cancel.
-    pub fn drain(&self) {
-        self.deployment.draining.store(true, Ordering::Release);
-    }
-
     fn close(&mut self) {
-        self.deployment.lifetime.close();
+        self.deployment.closed.store(true, Ordering::Release);
         self.cleanup.close();
     }
 
-    /// Joins supervised facilities. The application owns its tasks, mounts
+    /// Joins supervised services. The application owns its tasks, mounts
     /// and external SDKs. Retry on the same Servient after interruption.
     pub async fn shutdown(&mut self) -> Result<()> {
         self.close();
@@ -200,16 +243,12 @@ impl Drop for Servient {
     }
 }
 
-// Only live resources needing a synchronous retirement signal install hooks.
-// Remove on detach. Invoke outside the lock, including on deployment closure.
-type Detach = Arc<dyn Fn() + Send + Sync>;
-#[derive(Default)]
-struct Lifetime {
+pub(crate) struct Deployment {
+    pub security: Arc<dyn Security>,
     closed: AtomicBool,
-    hooks: Mutex<BTreeMap<usize, Detach>>,
 }
 
-impl Lifetime {
+impl Deployment {
     fn check(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             Err(Failure::Retired)
@@ -217,110 +256,76 @@ impl Lifetime {
             Ok(())
         }
     }
-    fn watch(&self, id: usize, detach: Detach) -> Result<()> {
-        let mut hooks = self.hooks.lock().unwrap();
+
+    pub(crate) fn attach(self: &Arc<Self>, target: TargetConfig) -> Result<Arc<Access>> {
         self.check()?;
-        hooks.insert(id, detach);
-        Ok(())
-    }
-    fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let hooks = std::mem::take(&mut *self.hooks.lock().unwrap());
-        for detach in hooks.into_values() {
-            detach();
-        }
-    }
-}
-
-pub(crate) struct Deployment {
-    pub security: Arc<dyn Security>,
-    draining: AtomicBool,
-    lifetime: Lifetime,
-}
-
-impl Deployment {
-    fn admit(&self, control: bool) -> Result<()> {
-        self.lifetime.check()?;
-        if !control && self.draining.load(Ordering::Acquire) {
-            return Err(Failure::Retired);
-        }
-        Ok(())
-    }
-    pub(crate) fn register(self: &Arc<Self>, instance: Instance) -> Result<Arc<Registration>> {
-        self.admit(false)?;
-        Ok(Arc::new(Registration {
-            instance,
+        Ok(Arc::new(Access {
+            target,
             deployment: self.clone(),
             active: AtomicBool::new(false),
-            lifetime: Lifetime::default(),
         }))
     }
 }
 
-/// Opaque identity scoped to the original allocation, including across Servients.
+/// Opaque equality for local policy and original return paths. Weak pointers
+/// cannot keep a target or its credentials alive. No global ID allocator.
 #[derive(Clone)]
-pub struct RegistrationId(std::sync::Weak<Registration>);
-impl PartialEq for RegistrationId {
+pub struct Origin(Weak<Access>);
+impl PartialEq for Origin {
     fn eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
     }
 }
-impl Eq for RegistrationId {}
+impl Eq for Origin {}
 
-pub struct Registration {
-    pub instance: Instance,
-    deployment: Arc<Deployment>,
-    active: AtomicBool,
-    lifetime: Lifetime,
+/// Only the application holding this capability or the originating handle
+/// may revoke a Consumer attachment. Deployment shutdown covers all of them.
+#[derive(Clone)]
+pub struct Revoker(Weak<Access>);
+impl Revoker {
+    pub fn revoke(&self) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.revoke();
+        }
+    }
 }
 
-impl Registration {
-    pub fn id(self: &Arc<Self>) -> RegistrationId {
-        RegistrationId(Arc::downgrade(self))
+pub(crate) struct Access {
+    target: TargetConfig,
+    deployment: Arc<Deployment>,
+    active: AtomicBool,
+}
+
+impl Access {
+    pub(crate) fn origin(self: &Arc<Self>) -> Origin {
+        Origin(Arc::downgrade(self))
     }
-    pub fn description(&self) -> &ThingDescription {
-        &self.instance.td
+    pub(crate) fn revoker(self: &Arc<Self>) -> Revoker {
+        Revoker(Arc::downgrade(self))
+    }
+    pub(crate) fn description(&self) -> &ThingDescription {
+        &self.target.td
     }
 
+    // Called once before the owner is returned. Never reactivate on reuse.
     pub(crate) fn activate(&self) -> Result<()> {
-        self.deployment.admit(false)?;
+        self.deployment.check()?;
         self.active.store(true, Ordering::Release);
         Ok(())
     }
-
-    pub(crate) fn admit(&self, control: bool) -> Result<()> {
-        self.deployment.admit(control)?;
+    pub(crate) fn check(&self) -> Result<()> {
         if !self.active.load(Ordering::Acquire) {
             return Err(Failure::Retired);
         }
-        self.lifetime.check()
-    }
-    pub fn check(&self) -> Result<()> {
-        self.admit(true)
+        self.deployment.check()
     }
     pub(crate) fn revoke(&self) {
-        self.lifetime.close();
+        self.active.store(false, Ordering::Release);
     }
 
-    /// The same idempotent detach may run on either closure. Capture the
-    /// specific receiver or job, without a strong reference to this owner.
-    pub fn on_retire(self: &Arc<Self>, detach: impl Fn() + Send + Sync + 'static) -> Result<Watch> {
-        let detach: Detach = Arc::new(detach);
-        let watch = Watch {
-            owner: self.clone(),
-            detach: detach.clone(),
-        };
-        let id = watch.id();
-        self.lifetime.watch(id, detach.clone())?;
-        self.deployment.lifetime.watch(id, detach)?;
-        Ok(watch)
-    }
-
-    /// Reject withdrawal observed during policy evaluation. A grant permits
-    /// local acceptance at this check. Already accepted effects may run later.
-    pub fn authorize(
+    /// The final successful check accepts this local step. Revocation rejects
+    /// subsequent admissions. Already accepted effects can still run later.
+    pub(crate) fn authorize(
         self: &Arc<Self>,
         purpose: Purpose,
         path: &PreparedForm,
@@ -330,48 +335,29 @@ impl Registration {
         let grant =
             self.deployment
                 .security
-                .authorize(purpose, self.id(), &self.instance, path, peer)?;
+                .authorize(purpose, self.origin(), &self.target, path, peer)?;
         self.check()?;
         Ok(grant)
     }
 }
 
-pub struct Watch {
-    owner: Arc<Registration>,
-    detach: Detach,
-}
-impl Watch {
-    fn id(&self) -> usize {
-        // The watch keeps this allocation alive until both entries are gone.
-        Arc::as_ptr(&self.detach) as *const () as usize
-    }
-}
-impl Drop for Watch {
-    fn drop(&mut self) {
-        for lifetime in [&self.owner.lifetime, &self.owner.deployment.lifetime] {
-            let removed = lifetime.hooks.lock().unwrap().remove(&self.id());
-            drop(removed);
-        }
-    }
-}
-
 pub struct Exchange {
-    pub owner: Arc<Registration>,
+    pub(crate) owner: Arc<Access>,
     pub path: Arc<PreparedForm>,
     pub options: Options,
 }
 
 impl Exchange {
     pub(crate) fn new(
-        owner: &Arc<Registration>,
+        owner: &Arc<Access>,
         path: Arc<PreparedForm>,
         mut options: Options,
     ) -> Result<Self> {
         if options.deadline <= std::time::Instant::now() {
             return Err(Failure::Deadline);
         }
-        owner.admit(path.key.op.is_control())?;
-        if let Some(fixed) = owner.instance.variables.get(&path.form.index) {
+        owner.check()?;
+        if let Some(fixed) = owner.target.variables.get(&path.form.index) {
             for (name, value) in fixed {
                 match options.variables.get(name) {
                     Some(actual) if actual != value => return Err(Failure::InvalidData),
@@ -394,12 +380,26 @@ impl Exchange {
         })
     }
 
+    pub fn description(&self) -> &ThingDescription {
+        self.owner.description()
+    }
+
+    pub fn principal(&self) -> Option<&Name> {
+        self.owner.target.principal.as_ref()
+    }
+
+    pub fn disclose(&self, peer: &Peer) -> Result<()> {
+        self.owner
+            .authorize(Purpose::Disclose, &self.path, peer)
+            .map(drop)
+    }
+
     pub fn target(&self) -> Result<Name> {
-        let identity = self.owner.description().identity();
-        let base = identity
+        let metadata = self.owner.description().metadata();
+        let base = metadata
             .base
             .as_deref()
-            .or(identity.retrieved_from.as_deref());
+            .or(metadata.retrieved_from.as_deref());
         resolve(
             base,
             &self.owner.description().endpoint(&self.path.form).href,

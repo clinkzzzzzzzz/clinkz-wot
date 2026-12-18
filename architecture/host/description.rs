@@ -26,7 +26,7 @@ pub enum Edition {
 }
 
 /// Common source terms with original spelling, including nested extensions.
-/// The original tree has slots for identity and each Form's address and
+/// The original tree has slots for metadata and each Form's address and
 /// extension terms. Serialization fills those slots from the admitted TD.
 #[derive(PartialEq, Eq)]
 pub struct Vocabulary {
@@ -92,7 +92,7 @@ pub struct Endpoint {
 }
 
 #[derive(PartialEq, Eq)]
-pub enum Affordance {
+pub enum AffordanceKind {
     Property {
         schema: Schema,
         observable: bool,
@@ -113,8 +113,8 @@ pub enum Affordance {
 }
 
 #[derive(PartialEq, Eq)]
-pub struct Interaction {
-    pub kind: Affordance,
+pub struct InteractionAffordance {
+    pub kind: AffordanceKind,
     pub variables: Map<Schema>,
     pub forms: Vec<Arc<Form>>,
     pub terms: Map<Value>,
@@ -130,9 +130,9 @@ pub struct Interface {
     pub security_definitions: Map<SecurityScheme>,
     pub security: Vec<Name>,
     pub variables: Map<Schema>,
-    pub properties: Map<Interaction>,
-    pub actions: Map<Interaction>,
-    pub events: Map<Interaction>,
+    pub properties: Map<InteractionAffordance>,
+    pub actions: Map<InteractionAffordance>,
+    pub events: Map<InteractionAffordance>,
     pub forms: Vec<Arc<Form>>,
     operations: BTreeMap<Key, Vec<Arc<Form>>>,
 }
@@ -152,7 +152,7 @@ impl Interface {
         })
     }
 
-    pub fn interaction(&self, key: &Key) -> Option<&Interaction> {
+    pub fn interaction(&self, key: &Key) -> Option<&InteractionAffordance> {
         let name = key.name.as_ref()?;
         match key.op.target() {
             Target::Property => self.properties.get(name),
@@ -182,7 +182,17 @@ impl Interface {
                     return Err(Failure::InvalidDescription);
                 }
                 for &op in ops {
-                    if op.target() != target {
+                    let newer = matches!(
+                        op,
+                        QueryAction
+                            | CancelAction
+                            | ObserveAllProperties
+                            | UnobserveAllProperties
+                            | SubscribeAllEvents
+                            | UnsubscribeAllEvents
+                            | QueryAllActions
+                    );
+                    if op.target() != target || (self.edition == Edition::Td10 && newer) {
                         return Err(Failure::InvalidDescription);
                     }
                     index
@@ -197,14 +207,16 @@ impl Interface {
             Ok(())
         };
         for (name, a) in &self.properties {
-            let Affordance::Property { schema, .. } = &a.kind else {
+            let AffordanceKind::Property { schema, .. } = &a.kind else {
                 return Err(Failure::InvalidDescription);
             };
-            let defaults: &[Operation] = match (schema.read_only, schema.write_only) {
-                (true, false) => &[ReadProperty],
-                (false, true) => &[WriteProperty],
-                (false, false) => &[ReadProperty, WriteProperty],
-                (true, true) => return Err(Failure::InvalidDescription),
+            // TD 2020 §5.4 gives both operations. TD 1.1 conditions the
+            // default on the access flags. Explicit op always wins.
+            let defaults: &[Operation] = match (self.edition, schema.read_only, schema.write_only) {
+                (Edition::Td10, ..) | (_, false, false) => &[ReadProperty, WriteProperty],
+                (_, true, false) => &[ReadProperty],
+                (_, false, true) => &[WriteProperty],
+                (_, true, true) => return Err(Failure::InvalidDescription),
             };
             add(Some(name), Target::Property, &a.forms, defaults)?;
         }
@@ -216,7 +228,10 @@ impl Interface {
                 Some(name),
                 Target::Event,
                 &a.forms,
-                &[SubscribeEvent, UnsubscribeEvent],
+                match self.edition {
+                    Edition::Td10 => &[SubscribeEvent],
+                    Edition::Td11 => &[SubscribeEvent, UnsubscribeEvent],
+                },
             )?;
         }
         add(None, Target::Thing, &self.forms, &[])?;
@@ -227,14 +242,14 @@ impl Interface {
 
 /// All relative references are interpreted with this instance's base.
 #[derive(Clone)]
-pub struct Identity {
+pub struct Metadata {
     pub id: Option<Name>,
     pub title: Name,
     pub base: Option<Name>,
     pub retrieved_from: Option<Name>,
 }
 
-impl Identity {
+impl Metadata {
     pub fn base_scheme(&self) -> Option<&str> {
         self.base
             .as_deref()
@@ -247,7 +262,7 @@ impl Identity {
 #[derive(Clone)]
 pub struct ThingDescription {
     pub(crate) interface: Arc<Interface>,
-    identity: Identity,
+    metadata: Metadata,
     endpoints: Arc<[Endpoint]>,
 }
 
@@ -255,11 +270,11 @@ impl ThingDescription {
     pub fn interface(&self) -> &Interface {
         &self.interface
     }
-    pub fn identity(&self) -> &Identity {
-        &self.identity
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        todo!("restore identity, all hrefs and scoped extension terms into preserved source slots")
+        todo!("restore metadata, all hrefs and scoped extension terms into preserved source slots")
     }
 
     pub fn endpoints(&self) -> &[Endpoint] {
@@ -271,13 +286,13 @@ impl ThingDescription {
 
     /// Controlled fleet construction. Substituting an address still requires
     /// validating the resulting complete document, including template scope.
-    pub fn specialize(&self, identity: Identity, endpoints: Arc<[Endpoint]>) -> Result<Self> {
+    pub fn specialize(&self, metadata: Metadata, endpoints: Arc<[Endpoint]>) -> Result<Self> {
         if endpoints.len() != self.endpoints.len() {
             return Err(Failure::InvalidDescription);
         }
         let td = Self {
             interface: self.interface.clone(),
-            identity,
+            metadata,
             endpoints,
         };
         td.validate_instance()?;
@@ -285,7 +300,7 @@ impl ThingDescription {
     }
 
     fn validate_instance(&self) -> Result<()> {
-        validate_identity(&self.interface, &self.identity)?;
+        validate_metadata(&self.interface, &self.metadata)?;
         for (key, forms) in self.interface.operations() {
             for form in forms {
                 validate_endpoint(self, key, self.endpoint(form))?;
@@ -295,7 +310,7 @@ impl ThingDescription {
     }
 
     /// Independently admitted descriptions can share structurally equal
-    /// semantics. Preserve every individual endpoint and the original identity.
+    /// semantics. Preserve every individual endpoint and the original metadata.
     pub(crate) fn share(&mut self, common: &Arc<Interface>) -> Result<()> {
         if !Arc::ptr_eq(&self.interface, common) && self.interface != *common {
             return Err(Failure::Conflict);
@@ -321,7 +336,7 @@ impl ThingModel {
 }
 
 pub struct InstanceSpec {
-    pub identity: Option<Identity>,
+    pub metadata: Option<Metadata>,
     pub substitutions: Map<Value>,
     pub optional_affordances: Vec<Name>,
     pub communication: Vec<Map<Value>>,
@@ -359,17 +374,17 @@ impl Processor {
             instance.substitutions,
             instance.optional_affordances,
         )?;
-        let complete = complete(partial, instance.identity, instance.communication)?;
+        let complete = complete(partial, instance.metadata, instance.communication)?;
         self.interpret(complete, None)
     }
 
     fn interpret(&self, root: Map<Value>, origin: Option<Name>) -> Result<ThingDescription> {
-        let (mut interface, identity, endpoints) = self.project(root, origin)?;
+        let (mut interface, metadata, endpoints) = self.project(root, origin)?;
         interface.index()?;
         validate_graph(&interface)?;
         let td = ThingDescription {
             interface: Arc::new(interface),
-            identity,
+            metadata,
             endpoints,
         };
         td.validate_instance()?;
@@ -387,7 +402,7 @@ impl Processor {
         &self,
         root: Map<Value>,
         origin: Option<Name>,
-    ) -> Result<(Interface, Identity, Arc<[Endpoint]>)> {
+    ) -> Result<(Interface, Metadata, Arc<[Endpoint]>)> {
         todo!(
             "recognize edition and contexts, check all required terms and types, project every section and apply edition defaults including response media and success"
         )
@@ -414,7 +429,7 @@ fn specialize(
 
 fn complete(
     partial: Map<Value>,
-    identity: Option<Identity>,
+    metadata: Option<Metadata>,
     communication: Vec<Map<Value>>,
 ) -> Result<Map<Value>> {
     todo!(
@@ -462,7 +477,7 @@ fn validate_graph(interface: &Interface) -> Result<()> {
     )
 }
 
-fn validate_identity(interface: &Interface, identity: &Identity) -> Result<()> {
+fn validate_metadata(interface: &Interface, metadata: &Metadata) -> Result<()> {
     todo!(
         "check instance fields and resolution of relative references against base and retrieval URI"
     )

@@ -1,6 +1,6 @@
-//! Public extension points. Bindings supply protocol mappings and retain
-//! their native clients, listeners, correlation state and connection pools.
-use super::description::{Form, Identity, Interface};
+//! Extension surface for runtime-selected bindings. A direct adapter can
+//! use its existing SDK and implement just bind and start for a finite call.
+use super::description::{Form, Interface};
 use super::producer::{Ingress, Publication};
 use super::runtime::{Exchange, Grant, Peer};
 use super::*;
@@ -9,145 +9,112 @@ pub use crate::Role;
 
 pub trait Codec: Send + Sync {
     fn supports(&self, media_type: &str, coding: Option<&str>) -> bool;
-    fn encode(&self, value: &Value, media_type: &str) -> Result<Vec<u8>>;
-    fn decode(&self, bytes: &[u8], media_type: &str) -> Result<Value>;
+    fn encode(&self, value: &Value, media_type: &str, coding: Option<&str>) -> Result<Vec<u8>>;
+    fn decode(&self, bytes: &[u8], media_type: &str, coding: Option<&str>) -> Result<Value>;
 }
 
 pub struct Representation {
     pub media_type: Name,
-    pub codec: Arc<dyn Codec>,
+    pub coding: Option<Name>,
+    pub codec: Option<Arc<dyn Codec>>,
 }
 
-/// Compile-time support for a single operation on one form. Codec selection
-/// includes every declared response, even one representing application failure.
+impl Representation {
+    pub fn encode(&self, value: &Value) -> Result<Vec<u8>> {
+        self.codec.as_ref().ok_or(Failure::Unsupported)?.encode(
+            value,
+            &self.media_type,
+            self.coding.as_deref(),
+        )
+    }
+    pub fn decode(&self, body: &[u8]) -> Result<Value> {
+        self.codec.as_ref().ok_or(Failure::Unsupported)?.decode(
+            body,
+            &self.media_type,
+            self.coding.as_deref(),
+        )
+    }
+}
+
+/// Every successful mapping must handle all applicable payloads, including
+/// additional responses. Bodyless paths and native codecs need no registry hit.
 pub struct PreparedForm {
     pub key: Key,
     pub form: Arc<Form>,
-    pub security: Vec<Name>, // references to definitions in the admitted interface
+    pub security: Vec<Name>,
     pub request: Representation,
     pub primary: Representation,
     pub additional: Vec<Representation>,
 }
 
-/// Compile invariant work once per operation and Form. Actual addresses,
-/// protocol extensions and facility eligibility are inputs to bind.
-/// Ok(None) declines a candidate. Errors abort the entire preparation.
-pub trait ClientBinding: Send + Sync {
-    fn compile(
-        self: Arc<Self>,
-        interface: &Interface,
-        path: &PreparedForm,
-    ) -> Result<Option<Arc<dyn ClientMapping>>>;
+impl PreparedForm {
+    /// Conservative qualification for adapters using the structured codecs.
+    pub fn has_codecs(&self, request_body: bool, response_body: bool) -> bool {
+        (!request_body || self.request.codec.is_some())
+            && (!response_body || self.primary.codec.is_some())
+            && self.additional.iter().all(|r| r.codec.is_some())
+    }
 }
 
-pub trait ClientMapping: Send + Sync {
-    /// No traffic. A compatible mapping may return itself as the method.
+/// Optional compilation of invariant terms. The resulting binding can capture
+/// expensive work once per operation/Form. Direct installation reuses the adapter.
+pub type Compiler<B> = dyn Fn(&Interface, &PreparedForm) -> Result<Option<Arc<B>>> + Send + Sync;
+
+/// Qualify actual operands, protocol terms, representation and authentication.
+/// No traffic. None declines a candidate. Err aborts attachment.
+pub trait ClientBinding: Send + Sync {
     fn bind(
         self: Arc<Self>,
-        instance: &Instance,
+        target: &TargetConfig,
         path: &PreparedForm,
-    ) -> Result<Option<ClientRoute>>;
-}
-
-pub enum ClientRoute {
-    Start(Arc<dyn ClientMethod>, Option<Domain>),
-    Control(Arc<dyn Control>, Domain),
+    ) -> Result<Option<Arc<dyn ClientMethod>>>;
 }
 
 pub trait ClientMethod: Send + Sync {
-    fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>>;
-}
-
-/// A native session or explicit profile supplies the relationship. Sharing
-/// this object commits the participants to one interpretation of T. Each
-/// binding also checks the actual instance before offering a route.
-type Relation = dyn Fn(&Instance, &PreparedForm, &PreparedForm) -> bool + Send + Sync;
-#[derive(Clone)]
-pub struct Domain(Arc<Relation>);
-
-impl Domain {
-    pub(crate) fn connects(
+    /// An affirmative answer commits the method to providing this control
+    /// on every applicable continuation. The adapter can delegate to another
+    /// protocol under an explicit profile. Independent Forms alone prove nothing.
+    fn supports_control(
         &self,
-        other: &Self,
-        instance: &Instance,
+        target: &TargetConfig,
         start: &PreparedForm,
         control: &PreparedForm,
-    ) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) && (self.0)(instance, start, control)
+    ) -> Result<bool> {
+        Ok(false)
     }
-}
 
-pub struct Correlation<T> {
-    domain: Domain,
-    marker: std::marker::PhantomData<fn(T) -> T>,
-}
+    /// Authorize the actual destination before handoff, check disclosure
+    /// before returning data and preserve dispatch and response evidence.
+    /// Validate the selected branch, operation output and any profile envelope.
+    /// Native representations owe the same checks as PreparedForm::reply.
+    fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>>;
 
-/// Only a selected control from the same domain may interpret this value.
-/// No protocol identifier is converted to an Engine-wide wire format.
-#[derive(Clone)]
-pub struct Continuation {
-    domain: Domain,
-    value: Arc<dyn std::any::Any + Send + Sync>,
-}
-
-impl<T: Send + Sync + 'static> Correlation<T> {
-    pub fn new(
-        relates: impl Fn(&Instance, &PreparedForm, &PreparedForm) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            domain: Domain(Arc::new(relates)),
-            marker: std::marker::PhantomData,
-        }
-    }
-    pub fn domain(&self) -> Domain {
-        self.domain.clone()
-    }
-    pub fn capture(&self, value: T) -> Continuation {
-        Continuation {
-            domain: self.domain(),
-            value: Arc::new(value),
-        }
-    }
-    pub fn recover(&self, reference: Continuation) -> Result<Arc<T>> {
-        if !Arc::ptr_eq(&reference.domain.0, &self.domain.0) {
-            return Err(Failure::Conflict);
-        }
-        reference.value.downcast().map_err(|_| Failure::Conflict)
+    /// Optional design sketch. A mapping may also supply a bounded read.
+    fn open(&self, call: Exchange) -> BoxFuture<'_, Outcome<super::data::Stream>> {
+        Box::pin(async { Err(Error::before(Failure::Unsupported)) })
     }
 }
 
 pub enum Started {
     Finished(Reply),
-    /// An ongoing invocation with declared controls must supply its identity.
-    /// Missing mandatory wire evidence is a binding error with the original
-    /// effect and response branch. It cannot be reported as a finished job.
     Accepted {
         acknowledgement: Reply,
-        reference: Option<Continuation>,
+        /// Required for declared controls. Missing required wire correlation
+        /// is an error with the original response evidence.
+        control: Option<Box<dyn ActionControl>>,
     },
-    /// A declared termination operation requires a continuation.
     Subscribed {
-        acknowledgement: Reply,
+        acknowledgement: Option<Reply>,
         source: Box<dyn Source>,
-        reference: Option<Continuation>,
     },
 }
 
-pub enum Controlled {
-    Status(Status),
-    Cancellation(Reply), // response to the request, possibly only an acknowledgement
-    Stopped,
-}
-
-/// Use the selected control's own representation, policy and real destination.
-/// A query and a cancellation can execute concurrently on the same reference.
-pub trait Control: Send + Sync {
-    fn run(
-        &self,
-        call: Exchange,
-        reference: Continuation,
-        input: Option<Value>,
-    ) -> BoxFuture<'_, Outcome<Controlled>>;
+/// Native invocation identity stays in this object. Each call supplies its
+/// own selected Form, authorization and deadline. Apply the same dispatch,
+/// response validation and disclosure rules as ClientMethod::start.
+pub trait ActionControl: Send + Sync {
+    fn query(&self, call: Exchange) -> BoxFuture<'_, Outcome<QueryResult>>;
+    fn cancel(&self, call: Exchange) -> BoxFuture<'_, Outcome<Reply>>;
 }
 
 pub struct Delivery {
@@ -157,81 +124,57 @@ pub struct Delivery {
 }
 
 /// A one-use return path to this occurrence, including its original peer.
-/// Dropping it abandons this reply only.
 pub trait Respond: Send {
     fn destination(&self) -> &Peer;
     fn send(self: Box<Self>, grant: Grant, response: Value) -> BoxFuture<'static, Outcome<()>>;
 }
 
-/// The binding keeps physical membership separate from each logical receiver.
-/// Drop detaches local interest. The driver completes any outstanding teardown.
+/// Own one receiver. Drop detaches it and transfers pending physical cleanup
+/// to the binding. A stop attempt must leave its progress in the receiver,
+/// including when the returned future is abandoned. Never silently replay it.
 pub trait Source: Send {
     fn next(&mut self) -> BoxFuture<'_, Outcome<Option<Delivery>>>;
+    fn termination(&self) -> Termination;
+    fn stop(
+        &mut self,
+        call: Exchange,
+        input: Option<Value>,
+    ) -> BoxFuture<'_, Outcome<Option<Reply>>>;
 }
 
 pub trait ServerBinding: Send + Sync {
-    /// A publisher can contribute concrete endpoints to an incomplete model.
-    fn describe(&self, model: &ThingModel, identity: &Identity) -> Result<Map<Value>>;
-    fn compile(
-        &self,
-        interface: &Interface,
-        path: &PreparedForm,
-    ) -> Result<Option<Arc<dyn ServerMapping>>>;
-}
-
-pub trait ServerMapping: Send + Sync {
     fn bind(
         self: Arc<Self>,
-        instance: &Instance,
+        target: &TargetConfig,
         path: &PreparedForm,
-    ) -> Result<Option<ServerRoute>>;
+    ) -> Result<Option<Arc<dyn ServerMethod>>>;
 }
 
-#[derive(Clone)]
-pub struct ServerRoute {
-    pub method: Arc<dyn ServerMethod>,
-    /// Publishers in one domain share the service that retains and resolves
-    /// the original Job or Interest under its registration and principal.
-    pub domain: Option<Domain>,
+/// Only cooperating publishers need a common resolver. Both routes must
+/// use this same service to retain and recover the original job or interest.
+pub trait Resolver: Send + Sync {
+    fn connects(&self, target: &TargetConfig, start: &PreparedForm, control: &PreparedForm)
+    -> bool;
 }
 
 pub trait ServerMethod: Send + Sync {
-    /// Reserve the route on the actual facility. The ingress remains closed
-    /// until all participants are ready. Drop must undo this exact reservation.
+    /// True for routes which can create continuing work, even if no control
+    /// is advertised. Terminal-only invocations have no live job to control.
+    fn continues(&self) -> bool {
+        false
+    }
+    fn resolver(&self) -> Option<Arc<dyn Resolver>> {
+        None
+    }
+
+    /// Reserve the exact route. Cancellation rolls back provisional resources.
+    /// Ingress stays closed until all mounts have succeeded.
     fn mount(&self, ingress: Ingress) -> BoxFuture<'_, Result<Box<dyn Mount>>>;
 }
 
 pub trait Mount: Send + Sync {
-    /// Enqueue independently for matching subscribers. Return pressure or
-    /// rejection here. Completion and application replies use Publication.
-    fn publish(&self, publication: Publication) -> Result<()>;
-}
-
-/// Dropping a task handle detaches the observer. The executor continues
-/// the task until it has processed close and released native resources.
-pub trait Executor: Send + Sync {
-    fn spawn(self: Arc<Self>, task: BoxFuture<'static, ()>) -> Result<Box<dyn Task>>;
-}
-
-pub trait Task: Send + Sync {
-    /// Cancellation leaves completion observable on the same handle.
-    fn join(&mut self) -> BoxFuture<'_, Result<()>>;
-}
-
-pub struct Capabilities {
-    pub client: Option<Arc<dyn ClientBinding>>,
-    pub server: Option<Arc<dyn ServerBinding>>,
-}
-
-/// Exclusive supervisor of one shared facility. Constructing it starts no work.
-/// The deployment owns it before start, including on partial failure.
-pub trait Facility: Send + Sync {
-    /// Record any task handle in self before awaiting readiness. A cancelled
-    /// start leaves enough state for close to finish the rollback.
-    fn start(&mut self, executor: Arc<dyn Executor>) -> BoxFuture<'_, Result<Capabilities>>;
-    /// Request closure even after a failed start. Background work owns
-    /// everything required for eventual cleanup if the observer goes away.
-    fn close(&self);
-    /// Safe to resume after cancellation or failure. Ok means released.
-    fn join(&mut self) -> BoxFuture<'_, Result<()>>;
+    /// Drop releases the reservation. Enqueue results are local to this Form.
+    fn publish(&self, publication: Publication) -> Outcome<()> {
+        Err(Error::before(Failure::Unsupported))
+    }
 }

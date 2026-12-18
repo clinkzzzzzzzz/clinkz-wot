@@ -3,15 +3,15 @@
 use adapters::{Broker, Http, HttpPublisher};
 use std::sync::Arc;
 use wot::host::{
-    Behavior, BoxFuture, Branch, Builder, ConsumedThing, Consumer, ExposedThing, Key, Map, Name,
-    Options, Outcome, Processor, Producer, Reply, Request, Result, Servient, ThingDescription,
-    ThingModel, Value,
-    binding::{Codec, Executor},
+    Behavior, BoxFuture, Branch, Builder, ConsumedThing, Consumer, Error, ExposedThing, Key, Map,
+    Name, Options, Outcome, Processor, Producer, Reply, Request, Result, Servient,
+    ThingDescription, ThingModel, Value,
+    binding::{Codec, PreparedForm},
     consumer::Response,
-    description::{Discovery, Endpoint, Identity, InstanceSpec},
+    description::{Discovery, Endpoint, InstanceSpec, Metadata},
     preparation::PreparedConsumer,
     producer::Handled,
-    runtime::{Peer, Security, StartError},
+    runtime::{Peer, Revoker, Security},
 };
 use wot::{Failure, Operation};
 
@@ -22,38 +22,42 @@ pub fn configure(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Bu
     Builder::new(security, codecs)
 }
 
-pub async fn client_only<P: Send + Sync + 'static>(
-    config: Builder,
-    client: Http<P>,
-) -> std::result::Result<Servient, StartError> {
-    config.client(client).start().await
+pub fn client_only<P: Send + Sync + 'static>(config: Builder, client: Http<P>) -> Servient {
+    config.client(client).build()
 }
 
-pub async fn server_only<R: Send + Sync + 'static>(
+pub fn server_only<R: Send + Sync + 'static>(
     config: Builder,
     server: HttpPublisher<R>,
-) -> std::result::Result<Servient, StartError> {
-    config.server(server).start().await
+) -> Servient {
+    config.server(server).build()
 }
 
-pub async fn combined<P, R, S>(
+/// The application keeps driving its existing pool, session and listener.
+/// Cloning a client shares the SDK. The Engine has no driver to register.
+pub fn combined<P, R, S>(
     config: Builder,
-    client: Http<P>,
-    broker: Broker<S>,
+    pool: Arc<P>,
+    session: Arc<S>,
+    principal: Name,
     server: HttpPublisher<R>,
-    executor: Arc<dyn Executor>,
-) -> std::result::Result<Servient, StartError>
+    profile: Arc<jobs::JobProfile>,
+) -> Servient
 where
     P: Send + Sync + 'static,
     R: Send + Sync + 'static,
-    S: Send + Sync + 'static,
+    S: adapters::Session + 'static,
 {
+    let http = Http {
+        pool,
+        principal: principal.clone(),
+        actions: Some(profile),
+    };
     config
-        .client(client)
-        .manage(broker, executor)
+        .client(http)
+        .client(Broker { session, principal })
         .server(server)
-        .start()
-        .await
+        .build()
 }
 
 /// A browser can inspect the entire TD even when this deployment cannot
@@ -71,16 +75,19 @@ pub async fn use_thing(
     consumer: &Consumer,
     td: ThingDescription,
     options: impl Fn() -> Options,
-) -> Outcome<Reply> {
-    let thing = consumer.consume(td)?;
+) -> Outcome<(Reply, Option<Outcome<Reply>>)> {
+    let thing = consumer.consume(td).map_err(Error::before)?;
     let level = Name::from("level");
     let ack = thing
         .write(level.clone(), Value::Number("42".into()), options())
         .await?;
-    if matches!(ack.branch, Branch::Additional { success: false, .. }) {
-        return Ok(ack);
+    if matches!(
+        ack.response.branch,
+        Branch::Additional { success: false, .. }
+    ) {
+        return Ok((ack, None));
     }
-    thing.read(level, options()).await
+    Ok((ack, Some(thing.read(level, options()).await)))
 }
 
 pub async fn read_selected(
@@ -96,28 +103,47 @@ pub async fn read_selected(
         .await
 }
 
+/// The owner can retain the weak revoker while handing the result to another
+/// task. The same pattern works for a subscription. The original handle ends here.
+pub async fn hand_off(
+    thing: ConsumedThing,
+    request: Request,
+    options: Options,
+) -> Outcome<(Revoker, Response)> {
+    let revoker = thing.revoker();
+    let response = thing.execute(request, options).await?;
+    drop(thing);
+    Ok((revoker, response))
+}
+
 pub async fn control(
-    thing: &ConsumedThing,
-    action: Name,
+    job: &wot::host::Invocation,
     options: impl Fn() -> Options,
-) -> Outcome<Response> {
-    let request = Request::Invoke {
-        action,
-        input: None,
-    };
-    let response = thing.execute(request, options()).await?;
-    if let Response::Accepted {
-        invocation: Some(job),
-        ..
-    } = &response
-        && job.can_query()
-    {
-        let status = job.query(options()).await?;
-        if matches!(status.state, wot::ActionState::Pending) && job.can_cancel() {
-            return Ok(Response::Finished(job.cancel(options()).await?));
+) -> Outcome<(wot::host::QueryResult, Option<Outcome<Reply>>)> {
+    let query = job.query(options()).await?;
+    let cancellation = match &query.status {
+        Some(s) if s.state == wot::ActionState::Pending && job.can_cancel() => {
+            Some(job.cancel(options()).await)
         }
-    }
-    Ok(response)
+        _ => None,
+    };
+    Ok((query, cancellation))
+}
+
+pub async fn invoke(
+    thing: ConsumedThing,
+    action: Name,
+    options: Options,
+) -> Outcome<(Revoker, Response)> {
+    hand_off(
+        thing,
+        Request::Invoke {
+            action,
+            input: None,
+        },
+        options,
+    )
+    .await
 }
 
 pub async fn notifications(
@@ -125,24 +151,28 @@ pub async fn notifications(
     property: Name,
     event: Name,
     options: impl Fn() -> Options,
-) -> Outcome<(Response, Response)> {
-    let changes = thing.execute(Request::Observe(property), options()).await?;
+) -> (Outcome<Response>, Outcome<Response>) {
+    let changes = thing.execute(Request::Observe(property), options()).await;
     let events = thing
         .execute(Request::Subscribe { event, input: None }, options())
-        .await?;
-    Ok((changes, events))
+        .await;
+    (changes, events)
 }
 
+/// Both results are useful even if the second operation fails. After an
+/// interrupted stop the caller still owns the receiver and can inspect it.
 pub async fn receive_one(
-    mut subscription: wot::host::Subscription,
+    subscription: &mut wot::host::Subscription,
     options: Options,
-) -> Outcome<Option<wot::host::consumer::Notification>> {
+) -> Outcome<(
+    Option<wot::host::consumer::Notification>,
+    Outcome<wot::host::consumer::StopReport>,
+)> {
     let notification = subscription.next().await?;
-    subscription.stop(None, options).await?;
-    Ok(notification)
+    Ok((notification, subscription.stop(None, options).await))
 }
 
-/// An inventory can keep compact device records and create a live registration
+/// An inventory can keep compact device records and attach a live target
 /// only while the application needs one. No per-device compilation cache.
 pub struct Fleet {
     prototype: ThingDescription,
@@ -159,12 +189,12 @@ impl Fleet {
 
     pub fn open(
         &self,
-        device: Identity,
+        device: Metadata,
         endpoints: Arc<[Endpoint]>,
         credentials: Name,
     ) -> Result<ConsumedThing> {
         let td = self.prototype.specialize(device, endpoints)?;
-        let mut instance = wot::host::Instance::from(td);
+        let mut instance = wot::host::TargetConfig::from(td);
         instance.credential_set = Some(credentials);
         self.compiled.attach(instance)
     }
@@ -175,6 +205,9 @@ impl Fleet {
 pub struct Gateway {
     pub upstream: Arc<ConsumedThing>,
     pub names: Map<Name>,
+    /// Application diagnostic sink. Preserve this leg without disclosing
+    /// upstream branches to a caller using a different TD.
+    pub observe_upstream: fn(&Outcome<Reply>),
 }
 
 impl Behavior for Gateway {
@@ -195,27 +228,31 @@ impl Behavior for Gateway {
             })
     }
 
-    fn handle(
-        &self,
-        _caller: &Peer,
-        request: Request,
+    fn handle<'a>(
+        &'a self,
+        _caller: &'a Peer,
+        path: &'a PreparedForm,
+        request: &'a Request,
         mut options: Options,
-    ) -> BoxFuture<'_, Result<Handled>> {
+    ) -> BoxFuture<'a, Result<Handled>> {
         Box::pin(async move {
             let Request::Read(local) = request else {
                 return Err(Failure::Unsupported);
             };
-            let name = self.names.get(&local).ok_or(Failure::Unsupported)?;
+            let name = self.names.get(local).ok_or(Failure::Unsupported)?;
             options.variables.clear();
-            let reply = self
-                .upstream
-                .read(name.clone(), options)
-                .await
-                .map_err(|error| error.cause)?;
-            if !matches!(reply.branch, Branch::Primary) {
+            let upstream = self.upstream.read(name.clone(), options).await;
+            (self.observe_upstream)(&upstream);
+            let reply = upstream.map_err(|e| e.cause)?;
+            if !matches!(reply.response.branch, Branch::Primary) {
                 return Err(Failure::Unsupported);
             }
-            Ok(Handled::Finished(reply))
+            // This gateway only translates primary reads. Ingress validates
+            // against the downstream schema and tracks reply delivery separately.
+            Ok(Handled::Finished(Reply {
+                response: path.response(None),
+                value: reply.value,
+            }))
         })
     }
 }
@@ -224,16 +261,30 @@ pub async fn expose(
     producer: &Producer,
     processor: &Processor,
     model: &ThingModel,
-    identity: Identity,
     spec: InstanceSpec,
     app: Arc<dyn Behavior>,
 ) -> Result<ExposedThing> {
-    let td = producer.describe(processor, model, identity, spec)?;
+    let td = processor.instantiate(model, spec)?;
     producer.expose(td, app).await
 }
 
 pub async fn retire(exposed: ExposedThing, servient: &mut Servient) -> Result<()> {
-    servient.drain();
+    // Application has stopped accepting work and settled the tasks it owns.
     exposed.withdraw();
     servient.shutdown().await
+}
+
+/// A provisioning tool borrows the compiled image while emitting board
+/// constants. The board owns the copied strings, code and referenced tables.
+pub fn provision<T: wot::host::provisioning::Translator>(
+    processor: &Processor,
+    model: &ThingModel,
+    spec: InstanceSpec,
+    role: wot::Role,
+    board: &T,
+    emit: impl FnOnce(wot::provisioned::Image<'_, T::Code>) -> Result<()>,
+) -> Result<()> {
+    let td = processor.instantiate(model, spec)?;
+    let compiled = wot::host::provisioning::generate(&td, role, board)?;
+    emit(compiled.image())
 }
