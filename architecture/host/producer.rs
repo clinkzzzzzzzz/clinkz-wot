@@ -1,10 +1,10 @@
 use super::binding::*;
 use super::preparation::PreparedProducer;
-use super::runtime::{Activity, Peer, Purpose, Registration, Runtime};
+use super::runtime::{Peer, Preparation, Purpose, Registration};
 use super::*;
 
 pub struct Producer {
-    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) preparation: Arc<Preparation>,
     pub(crate) bindings: Vec<Arc<dyn ServerBinding>>,
 }
 
@@ -59,7 +59,7 @@ pub enum Answer {
 pub trait ReturnPath: Send {
     fn deliver(
         self: Box<Self>,
-        activity: Arc<Activity>,
+        owner: Arc<Registration>,
         answer: Answer,
     ) -> BoxFuture<'static, Outcome<()>>;
 }
@@ -72,11 +72,11 @@ pub struct Ingress {
 
 impl Ingress {
     pub fn check_admission(&self) -> Result<()> {
-        self.owner.check()
+        self.owner.admit(self.path.key.op.is_control())
     }
 
-    pub fn registration(&self) -> u64 {
-        self.owner.id
+    pub fn registration(&self) -> super::runtime::RegistrationId {
+        self.owner.id()
     }
     pub fn description(&self) -> &ThingDescription {
         &self.owner.td
@@ -89,8 +89,8 @@ impl Ingress {
         options: Options,
         reply: Box<dyn ReturnPath>,
     ) -> Outcome<()> {
-        let activity = self.owner.enter(self.path.key.op.is_control())?;
-        activity.authorize(Purpose::Handle, &self.path, &peer)?;
+        self.owner.admit(self.path.key.op.is_control())?;
+        self.owner.authorize(Purpose::Handle, &self.path, &peer)?;
         let answer = match request {
             Incoming::Start(request) => {
                 self.path
@@ -105,14 +105,14 @@ impl Ingress {
                 Answer::Control(interest.stop(input).await?)
             }
         };
-        activity
+        self.owner
             .authorize(Purpose::Disclose, &self.path, &peer)
             .map_err(|cause| Error {
                 cause,
                 effect: Effect::Unknown,
                 branch: None,
             })?;
-        reply.deliver(activity, answer).await
+        reply.deliver(self.owner.clone(), answer).await
     }
 }
 
@@ -124,7 +124,7 @@ pub trait Responses: Send + Sync {
 
 #[derive(Clone)]
 pub struct Publication {
-    pub activity: Arc<Activity>,
+    pub owner: Arc<Registration>,
     pub path: Arc<PreparedForm>,
     pub occurrence: Arc<Occurrence>,
     pub responses: Option<Arc<dyn Responses>>,
@@ -132,7 +132,7 @@ pub struct Publication {
 
 impl Publication {
     pub fn authorize(&self, destination: &Peer) -> Result<super::runtime::Grant> {
-        self.activity
+        self.owner
             .authorize(Purpose::Disclose, &self.path, destination)
     }
 }
@@ -181,7 +181,7 @@ impl PreparedProducer {
         {
             return Err(Failure::Conflict);
         }
-        let owner = self.runtime.register(td)?;
+        let owner = self.deployment.register(td)?;
         let mut mounts = Vec::with_capacity(self.routes.len());
         if self
             .routes
@@ -247,7 +247,7 @@ impl ExposedThing {
         occurrence: Occurrence,
         responses: Option<Arc<dyn Responses>>,
     ) -> Result<Vec<Result<()>>> {
-        let activity = self.owner.enter(false)?;
+        self.owner.admit(false)?;
         self.owner
             .td
             .interface()
@@ -259,7 +259,7 @@ impl ExposedThing {
                 || (path.key.op == single && path.key.name.as_ref() == Some(&occurrence.member))
             {
                 receipts.push(mount.publish(Publication {
-                    activity: activity.clone(),
+                    owner: self.owner.clone(),
                     path: path.clone(),
                     occurrence: occurrence.clone(),
                     responses: responses.clone(),

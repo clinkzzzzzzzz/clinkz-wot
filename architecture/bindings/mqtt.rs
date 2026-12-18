@@ -1,10 +1,15 @@
 use super::*;
 
-// Broker. The session driver owns protocol progress, pending acknowledgements
+// Session. The session driver owns protocol progress, pending acknowledgements
 // and physical filters. A Source owns one logical receiver, never the session.
 pub struct Broker<S> {
-    pub session: Arc<S>,
-    pub principal: Name,
+    session: Arc<Session<S>>,
+    task: Option<Box<dyn Task>>,
+}
+
+struct Session<S> {
+    sdk: S,
+    principal: Name,
     filters: Mutex<Map<Filter>>,
     next: std::sync::atomic::AtomicU64,
     max_filters: usize,
@@ -12,16 +17,35 @@ pub struct Broker<S> {
 }
 
 impl<S> Broker<S> {
-    pub fn new(session: Arc<S>, principal: Name, max_filters: usize, max_receivers: usize) -> Self {
-        Self {
-            session,
+    pub fn new(sdk: S, principal: Name, max_filters: usize, max_receivers: usize) -> Self {
+        let session = Arc::new(Session {
+            sdk,
             principal,
             filters: Mutex::new(Map::new()),
             next: std::sync::atomic::AtomicU64::new(1),
             max_filters,
             max_receivers,
+        });
+        Self {
+            session,
+            task: None,
         }
     }
+}
+
+#[expect(dead_code, reason = "the protocol SDK supplies these events")]
+enum Packet {
+    Confirmation {
+        filter: Name,
+        subscription: u64,
+        subscribed: bool,
+    },
+    Message {
+        filter: Name,
+        subscription: u64,
+        occurrence: Occurrence,
+        peer: Peer,
+    },
 }
 
 struct Filter {
@@ -31,7 +55,6 @@ struct Filter {
 }
 
 struct Membership {
-    registration: u64,
     // The driver delivers only to members present at receipt. Waiting for
     // the next item never consumes a previous receiver's backlog.
     inbox: Arc<Mutex<Inbox>>,
@@ -39,6 +62,7 @@ struct Membership {
 
 #[derive(Default)]
 struct Inbox {
+    retired: bool,
     ready: Option<Outcome<Delivery>>,
     reader: Option<std::task::Waker>,
 }
@@ -50,11 +74,11 @@ enum FilterState {
 }
 
 struct Listen<S> {
-    broker: Arc<Broker<S>>,
+    broker: Arc<Session<S>>,
     qos: u8,
 }
 
-impl<S: Send + Sync + 'static> ClientBinding for Broker<S> {
+impl<S: Send + Sync + 'static> ClientBinding for Session<S> {
     fn compile(self: Arc<Self>, offer: &Offer<'_>) -> Result<Option<Selection>> {
         use Operation::*;
         if !matches!(
@@ -141,13 +165,14 @@ impl<S: Send + Sync + 'static> ClientMethod for Listen<S> {
 }
 
 struct Receiver<S> {
-    broker: Arc<Broker<S>>,
+    broker: Arc<Session<S>>,
     filter: Name,
     receiver: u64,
+    watch: Option<Watch>,
     inbox: Arc<Mutex<Inbox>>,
 }
 
-impl<S> Broker<S> {
+impl<S> Session<S> {
     async fn subscribe(
         self: &Arc<Self>,
         call: &Exchange,
@@ -155,7 +180,10 @@ impl<S> Broker<S> {
         peer: Peer,
         grant: Grant,
         qos: u8,
-    ) -> Outcome<(Receiver<S>, Reply)> {
+    ) -> Outcome<(Receiver<S>, Reply)>
+    where
+        S: Send + Sync + 'static,
+    {
         let filter = self.filter_key(request, peer, grant, qos)?;
         let receiver = self.unique_id()?;
         let inbox = Arc::new(Mutex::new(Inbox::default()));
@@ -178,20 +206,36 @@ impl<S> Broker<S> {
             group.receivers.insert(
                 receiver,
                 Membership {
-                    registration: call.activity.registration(),
                     inbox: inbox.clone(),
                 },
             );
         }
         // Install the RAII owner before the first await. Cancellation during
         // setup removes exactly this receiver, including before SUBACK.
-        let handle = Receiver {
+        let mut handle = Receiver {
+            watch: None,
             broker: self.clone(),
             filter,
             receiver,
             inbox,
         };
-        call.activity.check()?;
+        let session = Arc::downgrade(self);
+        let address = handle.filter.clone();
+        let inbox = handle.inbox.clone();
+        handle.watch = Some(call.owner.on_retire(move || {
+            if let Some(session) = session.upgrade() {
+                session.detach(&address, receiver);
+            }
+            let mut slot = inbox.lock().unwrap();
+            slot.retired = true;
+            slot.ready = None;
+            let reader = slot.reader.take();
+            drop(slot);
+            if let Some(waker) = reader {
+                waker.wake();
+            }
+        })?);
+        call.owner.check()?;
         self.wake_driver();
         let acknowledgement = self.established(&handle, call).await?;
         Ok((handle, acknowledgement))
@@ -256,6 +300,9 @@ impl<S> Broker<S> {
         };
         for inbox in recipients {
             let mut slot = inbox.lock().unwrap();
+            if slot.retired {
+                continue;
+            }
             slot.ready = Some(if slot.ready.is_some() {
                 Err(Failure::DeliveryGap.into())
             } else {
@@ -273,6 +320,29 @@ impl<S> Broker<S> {
         }
     }
 
+    async fn drive(&self) {
+        while let Some(packet) = self.progress().await {
+            match packet {
+                Packet::Confirmation {
+                    filter,
+                    subscription,
+                    subscribed,
+                } => self.confirmed(&filter, subscription, subscribed),
+                Packet::Message {
+                    filter,
+                    subscription,
+                    occurrence,
+                    peer,
+                } => self.receive(&filter, subscription, occurrence, peer),
+            }
+        }
+    }
+
+    async fn progress(&self) -> Option<Packet> {
+        let sdk = &self.sdk;
+        todo!("adapt SDK progress, including acknowledgement correlation, failure and closure")
+    }
+
     fn wake_driver(&self) {
         todo!("wake the session task to process removals")
     }
@@ -288,6 +358,9 @@ impl<S: Send + Sync + 'static> Source for Receiver<S> {
     fn next(&mut self) -> BoxFuture<'_, Outcome<Option<Delivery>>> {
         Box::pin(std::future::poll_fn(|cx| {
             let mut inbox = self.inbox.lock().unwrap();
+            if inbox.retired {
+                return std::task::Poll::Ready(Err(Failure::Retired.into()));
+            }
             if let Some(item) = inbox.ready.take() {
                 return std::task::Poll::Ready(item.map(Some));
             }
@@ -312,50 +385,34 @@ impl<S: Send + Sync + 'static> Source for Receiver<S> {
         })
     }
 }
-impl<S: Send + Sync + 'static> Driver for Broker<S> {
-    fn start(self: Arc<Self>, executor: &dyn Executor) -> Result<()> {
-        if self.max_receivers == 0 {
+
+// The binding capability is private. Only the supervisor can publish it.
+impl<S: Send + Sync + 'static> Facility for Broker<S> {
+    fn start(&mut self, executor: &dyn Executor) -> Result<Capabilities> {
+        if self.session.max_receivers == 0 {
             return Err(Failure::Capacity);
         }
-        executor.spawn(Box::pin(async move {
-            let session = &self.session;
-            todo!("drive the SDK, correlate acknowledgements by subscription ID and signal completion on exit")
-        }))
+        let session = self.session.clone();
+        self.task = Some(executor.spawn(Box::pin(async move {
+            session.drive().await;
+        }))?);
+        Ok(Capabilities {
+            client: Some(self.session.clone()),
+            server: None,
+        })
     }
-
-    fn revoke(&self, registration: u64) {
-        let mut revoked = vec![];
-        {
-            let mut filters = self.filters.lock().unwrap();
-            for group in filters.values_mut() {
-                group.receivers.retain(|_, member| {
-                    if member.registration != registration {
-                        return true;
-                    }
-                    revoked.push(member.inbox.clone());
-                    false
-                });
-                if group.receivers.is_empty() {
-                    group.state = FilterState::Unsubscribing;
-                }
-            }
-        }
-        for inbox in revoked {
-            let mut slot = inbox.lock().unwrap();
-            slot.ready = Some(Err(Failure::Retired.into()));
-            let reader = slot.reader.take();
-            drop(slot);
-            if let Some(waker) = reader {
-                waker.wake();
-            }
-        }
-        self.wake_driver();
-    }
-
     fn close(&self) {
-        todo!("stop joining new filters and wake the session to drain")
+        if self.task.is_some() {
+            todo!("signal the session task to stop joining filters, wake waiters and drain")
+        }
     }
-    fn join(&self) -> BoxFuture<'_, Result<()>> {
-        todo!("wait for session exit")
+    fn join(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(task) = &mut self.task {
+                task.join().await?;
+            }
+            self.task = None;
+            Ok(())
+        })
     }
 }

@@ -127,15 +127,29 @@ pub trait Mount: Send + Sync {
     fn publish(&self, publication: Publication) -> Result<()>;
 }
 
+/// Dropping a task handle detaches the observer. The executor continues
+/// the task until it has processed close and released native resources.
 pub trait Executor: Send + Sync {
-    fn spawn(&self, task: BoxFuture<'static, ()>) -> Result<()>;
+    fn spawn(&self, task: BoxFuture<'static, ()>) -> Result<Box<dyn Task>>;
 }
 
-/// Optional, one per shared facility requiring supervision. SDKs with their
-/// own progress model can start it directly. Shutdown includes joining tasks.
-pub trait Driver: Send + Sync {
-    fn start(self: Arc<Self>, executor: &dyn Executor) -> Result<()>;
-    fn revoke(&self, registration: u64);
+pub trait Task: Send + Sync {
+    /// Cancellation leaves completion observable on the same handle.
+    fn join(&mut self) -> BoxFuture<'_, Result<()>>;
+}
+
+pub struct Capabilities {
+    pub client: Option<Arc<dyn ClientBinding>>,
+    pub server: Option<Arc<dyn ServerBinding>>,
+}
+
+/// Exclusive supervisor of one shared facility. Constructing it starts no work.
+/// The deployment owns it before start, including on partial failure.
+pub trait Facility: Send + Sync {
+    fn start(&mut self, executor: &dyn Executor) -> Result<Capabilities>;
+    /// Request closure even after a failed start. Background work owns
+    /// everything required for eventual cleanup if the observer goes away.
     fn close(&self);
-    fn join(&self) -> BoxFuture<'_, Result<()>>;
+    /// Safe to resume after cancellation or failure. Ok means released.
+    fn join(&mut self) -> BoxFuture<'_, Result<()>>;
 }

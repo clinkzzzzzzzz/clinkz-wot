@@ -136,13 +136,13 @@ impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
             // The pool may reuse the connection once the body has been
             // collected or discarded. The application owns the decoded data.
             let value = call.path.reply(
-                call.activity.description().interface(),
+                call.owner.description().interface(),
                 &request,
                 reply.alternative,
                 reply.body.as_ref().map(|b| b.as_deref()).map_err(|e| *e),
                 reply.effect,
             )?;
-            call.activity
+            call.owner
                 .authorize(Purpose::Disclose, &call.path, &peer)
                 .map_err(|cause| Error {
                     cause,
@@ -304,7 +304,7 @@ fn local_uri(origin: &str, href: &str, identity: &Identity) -> Result<Name> {
 struct HttpMount<R> {
     router: Arc<Listener<R>>,
     key: (Name, Name),
-    registration: u64,
+    registration: RegistrationId,
 }
 
 impl<R> Drop for HttpMount<R> {

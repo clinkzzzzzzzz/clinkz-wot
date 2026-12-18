@@ -1,10 +1,10 @@
 use super::binding::*;
 use super::preparation::PreparedConsumer;
-use super::runtime::{Exchange, Purpose, Registration, Runtime};
+use super::runtime::{Exchange, Preparation, Purpose, Registration};
 use super::*;
 
 pub struct Consumer {
-    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) preparation: Arc<Preparation>,
     pub(crate) bindings: Vec<Arc<dyn ClientBinding>>,
 }
 
@@ -31,7 +31,7 @@ impl PreparedConsumer {
                 .client
                 .check_instance(&td, &method.primary, &method.controls)?;
         }
-        let owner = self.runtime.register(td)?;
+        let owner = self.deployment.register(td)?;
         owner.activate()?;
         Ok(ConsumedThing {
             definition: self.clone(),
@@ -177,7 +177,7 @@ pub struct EventReply {
 
 impl EventReply {
     pub async fn send(self, value: Value) -> Outcome<()> {
-        let activity = self.owner.enter(true)?;
+        self.owner.check()?;
         let interface = self.owner.td.interface();
         let event = interface
             .events
@@ -191,14 +191,16 @@ impl EventReply {
             return Err(Failure::Unsupported.into());
         };
         schema.check(data::Direction::ToThing, &value)?;
-        let grant = activity.authorize(Purpose::Send, &self.path, self.original.destination())?;
+        let grant = self
+            .owner
+            .authorize(Purpose::Send, &self.path, self.original.destination())?;
         self.original.send(grant, value).await
     }
 }
 
 impl Subscription {
     pub async fn next(&mut self) -> Outcome<Option<Notification>> {
-        let activity = self.owner.enter(false)?;
+        self.owner.check()?;
         let Some(item) = self.source.next().await? else {
             return Ok(None);
         };
@@ -210,7 +212,8 @@ impl Subscription {
             .td
             .interface()
             .check_occurrence(event, &item.occurrence)?;
-        activity.authorize(Purpose::Disclose, &self.path, &item.peer)?;
+        self.owner
+            .authorize(Purpose::Disclose, &self.path, &item.peer)?;
         let reply = item.respond.map(|original| EventReply {
             owner: self.owner.clone(),
             path: self.path.clone(),

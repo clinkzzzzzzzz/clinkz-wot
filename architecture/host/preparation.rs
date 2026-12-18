@@ -2,14 +2,14 @@
 //! Only the final instance check sees a particular device address.
 use super::binding::*;
 use super::description::{Form, Interface};
-use super::runtime::Runtime;
+use super::runtime::{Deployment, Preparation};
 use super::*;
 use std::collections::BTreeSet;
 
 type Paths = BTreeMap<Key, Vec<Arc<PreparedForm>>>;
 
 pub struct PreparedConsumer {
-    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) deployment: Arc<Deployment>,
     pub(crate) base_scheme: Option<Name>,
     pub(crate) interface: Arc<Interface>,
     pub(crate) methods: BTreeMap<Key, Method>,
@@ -22,13 +22,13 @@ pub(crate) struct Method {
 }
 
 pub struct PreparedProducer {
-    pub(crate) runtime: Arc<Runtime>,
+    pub(crate) deployment: Arc<Deployment>,
     pub(crate) base_scheme: Option<Name>,
     pub(crate) interface: Arc<Interface>,
     pub(crate) routes: Vec<(Arc<PreparedForm>, Arc<dyn ServerMethod>)>,
 }
 
-impl Runtime {
+impl Preparation {
     fn path(
         &self,
         role: Role,
@@ -36,7 +36,7 @@ impl Runtime {
         key: &Key,
         form: &Arc<Form>,
     ) -> Result<Option<Arc<PreparedForm>>> {
-        let Some(security) = self.security.select(role, td, form)? else {
+        let Some(security) = self.deployment.security.select(role, td, form)? else {
             return Ok(None);
         };
         let representation = |media: &Name| {
@@ -80,7 +80,10 @@ impl Consumer {
         for (key, forms) in interface.operations() {
             let mut choices = vec![];
             for form in forms {
-                if let Some(path) = self.runtime.path(Role::Consumer, interface, key, form)? {
+                if let Some(path) = self
+                    .preparation
+                    .path(Role::Consumer, interface, key, form)?
+                {
                     choices.push(path);
                 }
             }
@@ -118,7 +121,7 @@ impl Consumer {
             return Err(Failure::Unsupported);
         }
         Ok(Arc::new(PreparedConsumer {
-            runtime: self.runtime.clone(),
+            deployment: self.preparation.deployment.clone(),
             base_scheme: td.identity().base_scheme().map(Name::from),
             interface: td.interface.clone(),
             methods,
@@ -167,7 +170,7 @@ impl Producer {
             // alternatives the local Consumer would never select.
             for form in forms {
                 let path = self
-                    .runtime
+                    .preparation
                     .path(Role::Producer, td.interface(), key, form)?
                     .ok_or(Failure::Unsupported)?;
                 let mut selected = None;
@@ -182,7 +185,7 @@ impl Producer {
             }
         }
         Ok(Arc::new(PreparedProducer {
-            runtime: self.runtime.clone(),
+            deployment: self.preparation.deployment.clone(),
             base_scheme: td.identity().base_scheme().map(Name::from),
             interface: td.interface.clone(),
             routes,

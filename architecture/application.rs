@@ -11,59 +11,46 @@ use wot::host::{
     description::{Discovery, Identity, InstanceSpec},
     preparation::PreparedConsumer,
     producer::Handled,
-    runtime::{Peer, Security},
+    runtime::{Peer, Security, StartError},
 };
 use wot::{Failure, Operation};
 
-pub fn configure(
+pub fn configure(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Builder {
+    Builder::new(security, codecs)
+}
+
+pub async fn client_only<P: Send + Sync + 'static>(
+    config: Builder,
+    client: Http<P>,
+) -> std::result::Result<Servient, StartError> {
+    config.client(client).start().await
+}
+
+pub async fn server_only<R: Send + Sync + 'static>(
+    config: Builder,
+    server: HttpPublisher<R>,
+) -> std::result::Result<Servient, StartError> {
+    config.server(server).start().await
+}
+
+pub async fn combined<P, R, S>(
+    config: Builder,
+    client: Http<P>,
+    broker: Broker<S>,
+    server: HttpPublisher<R>,
     executor: Arc<dyn Executor>,
-    security: Arc<dyn Security>,
-    codecs: Vec<Arc<dyn Codec>>,
-) -> Builder {
-    Builder {
-        executor,
-        security,
-        codecs,
-        clients: vec![],
-        servers: vec![],
-        drivers: vec![],
-        max_active: 256,
-        max_controls: 16,
-    }
-}
-
-pub fn client_only<P: Send + Sync + 'static>(
-    mut config: Builder,
-    client: Http<P>,
-) -> Result<Servient> {
-    config.clients.push(Arc::new(client));
-    config.start()
-}
-
-pub fn server_only<R: Send + Sync + 'static>(
-    mut config: Builder,
-    server: HttpPublisher<R>,
-) -> Result<Servient> {
-    config.servers.push(Arc::new(server));
-    config.start()
-}
-
-pub fn combined<P, R, S>(
-    mut config: Builder,
-    client: Http<P>,
-    broker: Arc<Broker<S>>,
-    server: HttpPublisher<R>,
-) -> Result<Servient>
+) -> std::result::Result<Servient, StartError>
 where
     P: Send + Sync + 'static,
     R: Send + Sync + 'static,
     S: Send + Sync + 'static,
 {
-    config.clients.push(Arc::new(client));
-    config.drivers.push(broker.clone());
-    config.clients.push(broker);
-    config.servers.push(Arc::new(server));
-    config.start()
+    config
+        .client(client)
+        .manage(broker, executor)
+        .server(server)
+        .start()
+        .await
 }
 
 /// A browser can inspect the entire TD even when this deployment cannot
@@ -230,7 +217,8 @@ pub async fn expose(
     producer.expose(td, app).await
 }
 
-pub async fn retire(exposed: ExposedThing, servient: Servient) -> Result<usize> {
+pub async fn retire(exposed: ExposedThing, servient: &mut Servient) -> Result<()> {
+    servient.drain();
     exposed.withdraw();
     servient.shutdown().await
 }
