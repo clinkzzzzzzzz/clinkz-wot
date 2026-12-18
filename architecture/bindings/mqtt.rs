@@ -1,14 +1,25 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Waker};
 
-// Session. The session driver owns protocol progress, pending acknowledgements
-// and physical filters. A Source owns one logical receiver, never the session.
+// Only the managed task owns the native SDK after startup. Compiled mappings
+// and logical receivers can retain session metadata after the task has exited.
 pub struct Broker<S> {
-    session: Arc<Session<S>>,
+    sdk: Option<S>,
+    session: Arc<Session>,
     task: Option<Box<dyn Task>>,
 }
 
-struct Session<S> {
-    sdk: S,
+#[derive(Default)]
+struct Progress {
+    driver: Option<Waker>,
+    starter: Option<Waker>,
+    readiness: Option<Result<()>>,
+}
+
+struct Session {
+    progress: Mutex<Progress>,
+    closing: AtomicBool,
     interests: Correlation<ReceiverId>,
     principal: Name,
     filters: Mutex<Map<Filter>>,
@@ -20,7 +31,8 @@ struct Session<S> {
 impl<S> Broker<S> {
     pub fn new(sdk: S, principal: Name, max_filters: usize, max_receivers: usize) -> Self {
         let session = Arc::new(Session {
-            sdk,
+            progress: Mutex::default(),
+            closing: AtomicBool::new(false),
             interests: Correlation::new(|instance, primary, control| {
                 let start = primary.form.index;
                 let stop = control.form.index;
@@ -35,6 +47,7 @@ impl<S> Broker<S> {
             max_receivers,
         });
         Self {
+            sdk: Some(sdk),
             session,
             task: None,
         }
@@ -43,6 +56,7 @@ impl<S> Broker<S> {
 
 #[expect(dead_code, reason = "the protocol SDK supplies these events")]
 enum Packet {
+    Ready(Result<()>),
     Confirmation {
         filter: Name,
         subscription: u64,
@@ -71,6 +85,7 @@ struct Membership {
 #[derive(Default)]
 struct Inbox {
     retired: bool,
+    established: bool,
     ready: Option<Outcome<Delivery>>,
     reader: Option<std::task::Waker>,
 }
@@ -81,8 +96,8 @@ enum FilterState {
     Unsubscribing,
 }
 
-struct Listen<S> {
-    broker: Arc<Session<S>>,
+struct Listen {
+    broker: Arc<Session>,
     qos: u8,
 }
 
@@ -92,7 +107,7 @@ struct ReceiverId {
     peer: Peer,
 }
 
-impl<S: Send + Sync + 'static> ClientBinding for Session<S> {
+impl ClientBinding for Session {
     fn compile(
         self: Arc<Self>,
         interface: &Interface,
@@ -127,7 +142,7 @@ impl<S: Send + Sync + 'static> ClientBinding for Session<S> {
     }
 }
 
-impl<S: Send + Sync + 'static> ClientMapping for Session<S> {
+impl ClientMapping for Session {
     fn bind(
         self: Arc<Self>,
         instance: &Instance,
@@ -158,7 +173,7 @@ fn parse_qos(terms: &Map<Value>) -> Result<u8> {
     todo!("interpret mqv:qos under the active context")
 }
 
-impl<S: Send + Sync + 'static> ClientMethod for Listen<S> {
+impl ClientMethod for Listen {
     fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>> {
         Box::pin(async move {
             let peer = Peer {
@@ -183,15 +198,15 @@ impl<S: Send + Sync + 'static> ClientMethod for Listen<S> {
     }
 }
 
-struct Receiver<S> {
-    broker: Arc<Session<S>>,
+struct Receiver {
+    broker: Arc<Session>,
     filter: Name,
     receiver: u64,
     watch: Option<Watch>,
     inbox: Arc<Mutex<Inbox>>,
 }
 
-impl<S> Session<S> {
+impl Session {
     fn serves(&self, instance: &Instance, path: &PreparedForm) -> Result<bool> {
         todo!("verify broker, credential association, routing and compatible subscription options")
     }
@@ -202,15 +217,15 @@ impl<S> Session<S> {
         peer: Peer,
         grant: Grant,
         qos: u8,
-    ) -> Outcome<(Receiver<S>, Reply)>
-    where
-        S: Send + Sync + 'static,
-    {
+    ) -> Outcome<(Receiver, Reply)> {
         let filter = self.filter_key(request, peer, grant, qos)?;
         let receiver = self.unique_id()?;
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         {
             let mut groups = self.filters.lock().unwrap();
+            if self.closing.load(Ordering::Acquire) {
+                return Err(Failure::Retired.into());
+            }
             if groups.len() >= self.max_filters && !groups.contains_key(&filter) {
                 return Err(Failure::Capacity.into());
             }
@@ -225,6 +240,7 @@ impl<S> Session<S> {
             if group.receivers.len() >= self.max_receivers {
                 return Err(Failure::Capacity.into());
             }
+            inbox.lock().unwrap().established = matches!(group.state, FilterState::Active);
             group.receivers.insert(
                 receiver,
                 Membership {
@@ -272,8 +288,24 @@ impl<S> Session<S> {
     fn filter_key(&self, request: Request, peer: Peer, grant: Grant, qos: u8) -> Result<Name> {
         todo!("combine filter, authorized scope, QoS and delivery options")
     }
-    async fn established(&self, handle: &Receiver<S>, call: &Exchange) -> Outcome<Reply> {
-        todo!("await the session's per-filter SUBACK or an already active membership")
+    async fn established(&self, handle: &Receiver, call: &Exchange) -> Outcome<Reply> {
+        std::future::poll_fn(|cx| {
+            let mut slot = handle.inbox.lock().unwrap();
+            if slot.retired {
+                return Poll::Ready(Err(Failure::Retired));
+            }
+            if slot.established {
+                return Poll::Ready(Ok(()));
+            }
+            slot.reader = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await?;
+        call.owner.check()?;
+        Ok(Reply {
+            branch: Branch::Primary,
+            value: None,
+        })
     }
 
     fn detach(&self, filter: &str, receiver: u64) {
@@ -299,7 +331,20 @@ impl<S> Session<S> {
             return;
         }
         match (&group.state, subscribed) {
-            (FilterState::Subscribing, true) => group.state = FilterState::Active,
+            (FilterState::Subscribing, true) => {
+                group.state = FilterState::Active;
+                let receivers: Vec<_> = group.receivers.values().map(|m| m.inbox.clone()).collect();
+                drop(groups);
+                for receiver in receivers {
+                    let mut slot = receiver.lock().unwrap();
+                    slot.established = true;
+                    let reader = slot.reader.take();
+                    drop(slot);
+                    if let Some(reader) = reader {
+                        reader.wake();
+                    }
+                }
+            }
             (FilterState::Unsubscribing, false) => {
                 groups.remove(filter);
             }
@@ -342,9 +387,37 @@ impl<S> Session<S> {
         }
     }
 
-    async fn drive(&self) {
-        while let Some(packet) = self.progress().await {
+    async fn ready(&self) -> Result<()> {
+        std::future::poll_fn(|cx| {
+            let mut progress = self.progress.lock().unwrap();
+            if let Some(result) = progress.readiness {
+                return Poll::Ready(result);
+            }
+            progress.starter = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn signal_start(&self, result: Result<()>) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.readiness.get_or_insert(result);
+        let starter = progress.starter.take();
+        drop(progress);
+        if let Some(starter) = starter {
+            starter.wake();
+        }
+    }
+
+    async fn drive<S: Send>(&self, mut sdk: S) {
+        while let Some(packet) = std::future::poll_fn(|cx| {
+            self.progress.lock().unwrap().driver = Some(cx.waker().clone());
+            self.poll_sdk(&mut sdk, cx, self.closing.load(Ordering::Acquire))
+        })
+        .await
+        {
             match packet {
+                Packet::Ready(result) => self.signal_start(result),
                 Packet::Confirmation {
                     filter,
                     subscription,
@@ -358,25 +431,36 @@ impl<S> Session<S> {
                 } => self.receive(&filter, subscription, occurrence, peer),
             }
         }
+        self.progress.lock().unwrap().driver = None;
+        self.signal_start(Err(Failure::Transport));
     }
 
-    async fn progress(&self) -> Option<Packet> {
-        let sdk = &self.sdk;
-        todo!("adapt SDK progress, including acknowledgement correlation, failure and closure")
+    fn poll_sdk<S>(
+        &self,
+        sdk: &mut S,
+        cx: &mut std::task::Context<'_>,
+        closing: bool,
+    ) -> Poll<Option<Packet>> {
+        todo!(
+            "translate SDK events, service filters, resolve failures and drain on close before returning None"
+        )
     }
 
     fn wake_driver(&self) {
-        todo!("wake the session task to process removals")
+        let driver = self.progress.lock().unwrap().driver.take();
+        if let Some(driver) = driver {
+            driver.wake();
+        }
     }
 }
 
-impl<S> Drop for Receiver<S> {
+impl Drop for Receiver {
     fn drop(&mut self) {
         self.broker.detach(&self.filter, self.receiver);
     }
 }
 
-impl<S: Send + Sync + 'static> Source for Receiver<S> {
+impl Source for Receiver {
     fn next(&mut self) -> BoxFuture<'_, Outcome<Option<Delivery>>> {
         Box::pin(std::future::poll_fn(|cx| {
             let mut inbox = self.inbox.lock().unwrap();
@@ -392,7 +476,7 @@ impl<S: Send + Sync + 'static> Source for Receiver<S> {
     }
 }
 
-impl<S: Send + Sync> Control for Session<S> {
+impl Control for Session {
     fn run(
         &self,
         call: Exchange,
@@ -415,22 +499,27 @@ impl<S: Send + Sync> Control for Session<S> {
 
 // The binding capability is private. Only the supervisor can publish it.
 impl<S: Send + Sync + 'static> Facility for Broker<S> {
-    fn start(&mut self, executor: &dyn Executor) -> Result<Capabilities> {
-        if self.session.max_receivers == 0 {
-            return Err(Failure::Capacity);
-        }
-        let session = self.session.clone();
-        self.task = Some(executor.spawn(Box::pin(async move {
-            session.drive().await;
-        }))?);
-        Ok(Capabilities {
-            client: Some(self.session.clone()),
-            server: None,
+    fn start(&mut self, executor: Arc<dyn Executor>) -> BoxFuture<'_, Result<Capabilities>> {
+        Box::pin(async move {
+            if self.session.max_receivers == 0 || self.session.max_filters == 0 {
+                return Err(Failure::Capacity);
+            }
+            let sdk = self.sdk.take().ok_or(Failure::Conflict)?;
+            let session = self.session.clone();
+            self.task = Some(executor.spawn(Box::pin(async move {
+                session.drive(sdk).await;
+            }))?);
+            self.session.ready().await?;
+            Ok(Capabilities {
+                client: Some(self.session.clone()),
+                server: None,
+            })
         })
     }
     fn close(&self) {
         if self.task.is_some() {
-            todo!("signal the session task to stop joining filters, wake waiters and drain")
+            self.session.closing.store(true, Ordering::Release);
+            self.session.wake_driver();
         }
     }
     fn join(&mut self) -> BoxFuture<'_, Result<()>> {

@@ -89,7 +89,7 @@ impl Builder {
         for (facility, executor) in self.managed {
             cleanup.pending.push(facility);
             let current = cleanup.pending.last_mut().unwrap();
-            match current.start(executor.as_ref()) {
+            match current.start(executor).await {
                 Ok(bindings) => {
                     self.clients.extend(bindings.client);
                     self.servers.extend(bindings.server);
@@ -310,7 +310,7 @@ impl Registration {
         let detach: Detach = Arc::new(detach);
         let watch = Watch {
             owner: self.clone(),
-            key: Arc::new(()),
+            detach: detach.clone(),
         };
         let id = watch.id();
         self.lifetime.watch(id, detach.clone())?;
@@ -338,11 +338,12 @@ impl Registration {
 
 pub struct Watch {
     owner: Arc<Registration>,
-    key: Arc<()>,
+    detach: Detach,
 }
 impl Watch {
     fn id(&self) -> usize {
-        Arc::as_ptr(&self.key) as usize
+        // The watch keeps this allocation alive until both entries are gone.
+        Arc::as_ptr(&self.detach) as *const () as usize
     }
 }
 impl Drop for Watch {
@@ -372,12 +373,12 @@ impl Exchange {
         owner.admit(path.key.op.is_control())?;
         if let Some(fixed) = owner.instance.variables.get(&path.form.index) {
             for (name, value) in fixed {
-                if options
-                    .variables
-                    .insert(name.clone(), value.clone())
-                    .is_some()
-                {
-                    return Err(Failure::InvalidData);
+                match options.variables.get(name) {
+                    Some(actual) if actual != value => return Err(Failure::InvalidData),
+                    Some(_) => (),
+                    None => {
+                        options.variables.insert(name.clone(), value.clone());
+                    }
                 }
             }
         }

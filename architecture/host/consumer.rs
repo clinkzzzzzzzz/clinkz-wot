@@ -152,7 +152,7 @@ impl Invocation {
     }
     pub async fn cancel(&self, options: Options) -> Outcome<Reply> {
         match self.control(self.cancel.as_ref(), options).await? {
-            Controlled::Cancelled(reply) => Ok(reply),
+            Controlled::Cancellation(reply) => Ok(reply),
             _ => unreachable!("cancel returns a reply"),
         }
     }

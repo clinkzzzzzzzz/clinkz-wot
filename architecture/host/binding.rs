@@ -119,10 +119,13 @@ impl<T: Send + Sync + 'static> Correlation<T> {
 pub enum Started {
     Finished(Reply),
     /// An ongoing invocation with declared controls must supply its identity.
+    /// Missing mandatory wire evidence is a binding error with the original
+    /// effect and response branch. It cannot be reported as a finished job.
     Accepted {
         acknowledgement: Reply,
         reference: Option<Continuation>,
     },
+    /// A declared termination operation requires a continuation.
     Subscribed {
         acknowledgement: Reply,
         source: Box<dyn Source>,
@@ -132,7 +135,7 @@ pub enum Started {
 
 pub enum Controlled {
     Status(Status),
-    Cancelled(Reply), // response to the request, possibly only an acknowledgement
+    Cancellation(Reply), // response to the request, possibly only an acknowledgement
     Stopped,
 }
 
@@ -207,7 +210,7 @@ pub trait Mount: Send + Sync {
 /// Dropping a task handle detaches the observer. The executor continues
 /// the task until it has processed close and released native resources.
 pub trait Executor: Send + Sync {
-    fn spawn(&self, task: BoxFuture<'static, ()>) -> Result<Box<dyn Task>>;
+    fn spawn(self: Arc<Self>, task: BoxFuture<'static, ()>) -> Result<Box<dyn Task>>;
 }
 
 pub trait Task: Send + Sync {
@@ -223,7 +226,9 @@ pub struct Capabilities {
 /// Exclusive supervisor of one shared facility. Constructing it starts no work.
 /// The deployment owns it before start, including on partial failure.
 pub trait Facility: Send + Sync {
-    fn start(&mut self, executor: &dyn Executor) -> Result<Capabilities>;
+    /// Record any task handle in self before awaiting readiness. A cancelled
+    /// start leaves enough state for close to finish the rollback.
+    fn start(&mut self, executor: Arc<dyn Executor>) -> BoxFuture<'_, Result<Capabilities>>;
     /// Request closure even after a failed start. Background work owns
     /// everything required for eventual cleanup if the observer goes away.
     fn close(&self);

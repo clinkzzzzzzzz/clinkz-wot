@@ -1,6 +1,6 @@
 use super::binding::*;
 use super::preparation::PreparedProducer;
-use super::runtime::{Peer, Preparation, Purpose, Registration};
+use super::runtime::{Exchange, Peer, Preparation, Purpose, Registration};
 use super::*;
 
 pub struct Producer {
@@ -90,13 +90,18 @@ impl Ingress {
         options: Options,
         reply: Box<dyn ReturnPath>,
     ) -> Outcome<()> {
-        self.owner.admit(self.path.key.op.is_control())?;
+        // Apply the same admission, fixed URI operands and deadline at ingress.
+        let exchange = Exchange::new(&self.owner, self.path.clone(), options)?;
         self.owner.authorize(Purpose::Handle, &self.path, &peer)?;
         let answer = match request {
             Incoming::Start(request) => {
                 self.path
                     .validate_request(self.owner.description().interface(), &request)?;
-                Answer::Start(self.behavior.handle(&peer, request, options).await?)
+                Answer::Start(
+                    self.behavior
+                        .handle(&peer, request, exchange.options)
+                        .await?,
+                )
             }
             Incoming::Query(job) => Answer::Status(job.query().await?),
             Incoming::Cancel(job) => Answer::Control(job.cancel().await?),
