@@ -207,8 +207,7 @@ impl ExposedThing {
 
     pub fn property_changed(&self, name: Name, value: Value) -> Result<Vec<Result<()>>> {
         self.publish(
-            Operation::ObserveProperty,
-            Operation::ObserveAllProperties,
+            false,
             Occurrence {
                 member: name,
                 data: Some(value),
@@ -223,18 +222,12 @@ impl ExposedThing {
         data: Option<Value>,
         responses: Option<Arc<dyn Responses>>,
     ) -> Result<Vec<Result<()>>> {
-        self.publish(
-            Operation::SubscribeEvent,
-            Operation::SubscribeAllEvents,
-            Occurrence { member: name, data },
-            responses,
-        )
+        self.publish(true, Occurrence { member: name, data }, responses)
     }
 
     fn publish(
         &self,
-        single: Operation,
-        group: Operation,
+        event: bool,
         occurrence: Occurrence,
         responses: Option<Arc<dyn Responses>>,
     ) -> Result<Vec<Result<()>>> {
@@ -242,13 +235,11 @@ impl ExposedThing {
         self.owner
             .description()
             .interface()
-            .check_occurrence(single == Operation::SubscribeEvent, &occurrence)?;
+            .check_occurrence(event, &occurrence)?;
         let occurrence = Arc::new(occurrence);
         let mut receipts = vec![];
         for (path, mount) in &self.mounts {
-            if path.key.op == group
-                || (path.key.op == single && path.key.name.as_ref() == Some(&occurrence.member))
-            {
+            if path.declaration().delivers(&occurrence.member, event) {
                 receipts.push(mount.publish(Publication {
                     owner: self.owner.clone(),
                     path: path.clone(),

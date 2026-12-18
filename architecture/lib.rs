@@ -93,6 +93,16 @@ pub enum Role {
 }
 
 impl FormOp<'_> {
+    /// A change or event can reach both its named and Thing-wide listeners.
+    pub fn delivers(&self, member: &str, event: bool) -> bool {
+        use Operation::*;
+        match (event, self.op) {
+            (true, SubscribeAllEvents) | (false, ObserveAllProperties) => true,
+            (true, SubscribeEvent) | (false, ObserveProperty) => self.name == Some(member),
+            _ => false,
+        }
+    }
+
     pub fn covers(&self, other: &FormOp<'_>, role: Role) -> bool {
         self.name == other.name
             && self.op == other.op
