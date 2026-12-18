@@ -1,7 +1,10 @@
 //! Example application. A wait succeeds on the next write above its
 //! threshold. A crossing emits an event. A property keeps only its latest value.
 use serde_json::{Value, json};
-use sketch::{Control, Error, Feed, Invocation, Live, Properties, Read, Result, TD11, Watch, Work};
+use sketch::{
+    ActionControl, Actions, BoxFuture, Error, Invocation, Notifications, Properties, Read, Result,
+    Source, Subscription, TD11,
+};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
@@ -77,7 +80,7 @@ impl Properties for Lamp {
     }
 }
 
-impl Live for Lamp {
+impl Actions for Lamp {
     fn invoke(&self, name: &str, input: &Value) -> Result<Invocation> {
         if name != "waitAbove" {
             return Err(Error::Gone);
@@ -91,11 +94,13 @@ impl Live for Lamp {
         *slot = Some((limit, ticket.clone()));
         Ok(Invocation::Running(Box::new(ticket)))
     }
+}
 
-    fn watch(&self, source: Watch<'_>) -> Result<Box<dyn Feed>> {
+impl Notifications for Lamp {
+    fn watch(&self, source: Source<'_>) -> Result<Box<dyn Subscription>> {
         match source {
-            Watch::Property("level") => Ok(Box::new(Updates::Level(self.level.subscribe()))),
-            Watch::Event("high") => Ok(Box::new(Updates::High(self.high.subscribe()))),
+            Source::Property("level") => Ok(Box::new(Updates::Level(self.level.subscribe()))),
+            Source::Event("high") => Ok(Box::new(Updates::High(self.high.subscribe()))),
             _ => Err(Error::Gone),
         }
     }
@@ -134,8 +139,8 @@ impl Ticket {
     }
 }
 
-impl Control for Ticket {
-    fn status(&mut self) -> Work<'_, Value> {
+impl ActionControl for Ticket {
+    fn status(&mut self) -> BoxFuture<'_, Value> {
         Box::pin(async {
             match *self.0.lock().unwrap() {
                 State::Pending => Ok(json!("pending")),
@@ -146,7 +151,7 @@ impl Control for Ticket {
         })
     }
 
-    fn cancel(&mut self) -> Work<'_, ()> {
+    fn cancel(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async {
             self.finish(State::Cancelled)
                 .then_some(())
@@ -160,8 +165,8 @@ enum Updates {
     High(broadcast::Receiver<u8>),
 }
 
-impl Feed for Updates {
-    fn next(&mut self) -> Work<'_, Option<Value>> {
+impl Subscription for Updates {
+    fn next(&mut self) -> BoxFuture<'_, Option<Value>> {
         Box::pin(async {
             match self {
                 Self::Level(rx) => match rx.changed().await {
@@ -177,7 +182,7 @@ impl Feed for Updates {
         })
     }
 
-    fn stop(self: Box<Self>) -> Work<'static, ()> {
+    fn stop(self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             drop(self); // This transport needs no remote acknowledgement.
             Ok(())

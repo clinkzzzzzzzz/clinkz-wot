@@ -20,11 +20,11 @@ pub enum Error {
     Lagged(u64),
 }
 pub type Result<T> = std::result::Result<T, Error>;
-pub type Work<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 // A reusable read/write definition. Each call makes a fresh future.
-// The closure and each future may borrow the Thing and its binding.
-pub type Call<'a, I, O> = Box<dyn Fn(I) -> Work<'a, O> + Send + Sync + 'a>;
+// The closure and each future may borrow the consumed Thing and its binding.
+pub type Call<'a, I, O> = Box<dyn Fn(I) -> BoxFuture<'a, O> + Send + Sync + 'a>;
 
 #[derive(Clone, Copy)]
 pub enum Read<'a> {
@@ -33,24 +33,24 @@ pub enum Read<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub enum Watch<'a> {
+pub enum Source<'a> {
     Property(&'a str),
     Event(&'a str),
 }
 
 pub enum Invocation {
     Complete(Option<Value>),
-    Running(Box<dyn Control>),
+    Running(Box<dyn ActionControl>),
 }
 
-pub trait Control: Send {
-    fn status(&mut self) -> Work<'_, Value>;
-    fn cancel(&mut self) -> Work<'_, ()>;
+pub trait ActionControl: Send {
+    fn status(&mut self) -> BoxFuture<'_, Value>;
+    fn cancel(&mut self) -> BoxFuture<'_, ()>;
 }
 
-pub trait Feed: Send {
-    fn next(&mut self) -> Work<'_, Option<Value>>;
-    fn stop(self: Box<Self>) -> Work<'static, ()>;
+pub trait Subscription: Send {
+    fn next(&mut self) -> BoxFuture<'_, Option<Value>>;
+    fn stop(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
 // The binding can inspect fields at all three levels. Nothing here knows
@@ -65,13 +65,16 @@ pub struct Form<'a> {
 }
 
 impl Form<'_> {
-    pub fn offers(&self, op: &str) -> Result<bool> {
-        offers(self.context, self.raw, op)
+    // Action controls must be declared explicitly. The invocation default
+    // alone cannot establish how to query or cancel a particular invocation.
+    pub fn declares(&self, op: &str) -> Result<bool> {
+        Ok(self.raw.get("op").is_some() && offers(self.context, self.raw, op)?)
     }
 }
 
 // No traffic during selection. None declines a candidate, Err stops selection.
-// invoke/listen return unpolled futures. Live handles own their session state.
+// Invocation and subscription setup return unpolled futures. The resulting
+// handles own the state they need to outlive the consumed Thing.
 pub trait Binding: Send + Sync {
     fn reader<'a>(&'a self, _: Form<'a>) -> Result<Option<Call<'a, (), Value>>> {
         Ok(None)
@@ -79,10 +82,14 @@ pub trait Binding: Send + Sync {
     fn writer<'a>(&'a self, _: Form<'a>) -> Result<Option<Call<'a, Value, ()>>> {
         Ok(None)
     }
-    fn invoke<'a>(&'a self, _: Form<'a>, _: &'a Value) -> Result<Option<Work<'a, Invocation>>> {
+    fn invoke<'a>(
+        &'a self,
+        _: Form<'a>,
+        _: &'a Value,
+    ) -> Result<Option<BoxFuture<'a, Invocation>>> {
         Ok(None)
     }
-    fn listen<'a>(&'a self, _: Form<'a>) -> Result<Option<Work<'a, Box<dyn Feed>>>> {
+    fn listen<'a>(&'a self, _: Form<'a>) -> Result<Option<BoxFuture<'a, Box<dyn Subscription>>>> {
         Ok(None)
     }
 }
@@ -103,21 +110,21 @@ impl Servient {
         Ok(())
     }
 
-    pub fn consume(&self, text: &[u8]) -> Result<Thing<'_>> {
+    pub fn consume(&self, text: &[u8]) -> Result<ConsumedThing<'_>> {
         let td: Value = serde_json::from_slice(text).map_err(|_| Error::Description)?;
         if td["@context"] != TD11 || !td["title"].is_string() || td.get("security").is_none() {
             return Err(Error::Description);
         }
-        Ok(Thing { td, home: self })
+        Ok(ConsumedThing { td, servient: self })
     }
 }
 
-pub struct Thing<'s> {
+pub struct ConsumedThing<'s> {
     td: Value,
-    home: &'s Servient,
+    servient: &'s Servient,
 }
 
-impl Thing<'_> {
+impl ConsumedThing<'_> {
     // Static wrappers keep schema decisions on the application side of
     // the SPI. Only the binding call and its future are erased.
     pub fn reader(&self, target: Read<'_>) -> Result<impl AsyncFn() -> Result<Value> + '_> {
@@ -160,12 +167,18 @@ impl Thing<'_> {
             .await
     }
 
-    pub async fn watch(&self, source: Watch<'_>) -> Result<Box<dyn Feed>> {
-        let (context, op) = match source {
-            Watch::Property(p) => (&self.td["properties"][p], "observeproperty"),
-            Watch::Event(e) => (&self.td["events"][e], "subscribeevent"),
-        };
-        self.select(context, op, |b, f| b.listen(f))?.await
+    pub async fn observe(&self, name: &str) -> Result<Box<dyn Subscription>> {
+        self.select(&self.td["properties"][name], "observeproperty", |b, f| {
+            b.listen(f)
+        })?
+        .await
+    }
+
+    pub async fn subscribe(&self, name: &str) -> Result<Box<dyn Subscription>> {
+        self.select(&self.td["events"][name], "subscribeevent", |b, f| {
+            b.listen(f)
+        })?
+        .await
     }
 
     fn select<'a, T>(
@@ -181,7 +194,7 @@ impl Thing<'_> {
             }
             let href = raw["href"].as_str().ok_or(Error::Description)?;
             let (scheme, _) = href.split_once(':').ok_or(Error::Unsupported)?;
-            let Some(binding) = self.home.clients.get(scheme) else {
+            let Some(binding) = self.servient.clients.get(scheme) else {
                 continue;
             };
             let security = raw.get("security").unwrap_or(&self.td["security"]);
@@ -242,13 +255,16 @@ fn offers(context: &Value, form: &Value, op: &str) -> Result<bool> {
 }
 
 // Application callback surface for the example producer. The deployment
-// chooses which interfaces to publish. An HTTP-only lamp needn't implement Live.
+// chooses which capabilities to expose.
 pub trait Properties: Send + Sync {
     fn read(&self, target: Read<'_>) -> Result<Value>;
     fn write(&self, name: &str, value: Value) -> Result<()>;
 }
 
-pub trait Live: Send + Sync {
+pub trait Actions: Send + Sync {
     fn invoke(&self, name: &str, input: &Value) -> Result<Invocation>;
-    fn watch(&self, source: Watch<'_>) -> Result<Box<dyn Feed>>;
+}
+
+pub trait Notifications: Send + Sync {
+    fn watch(&self, source: Source<'_>) -> Result<Box<dyn Subscription>>;
 }

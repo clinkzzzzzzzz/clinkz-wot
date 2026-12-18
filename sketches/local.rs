@@ -1,13 +1,21 @@
-//! In-process transport double. A target resolves to an application by
-//! name. An invocation returns the specific job and a watch returns the
-//! receiver directly. The private "fixture" scheme has no wire contract.
+//! In-process test binding. The target names an application. Invocations
+//! return a job handle and subscriptions return a receiver directly.
+//! The private "fixture" scheme has no wire format.
 use super::{Mount, Routes};
 use serde_json::{Value, json};
-use sketch::{Binding, Error, Feed, Form, Invocation, Live, Result, Watch, Work};
+use sketch::{
+    Actions, Binding, BoxFuture, Error, Form, Invocation, Notifications, Result, Source,
+    Subscription,
+};
 use std::sync::Arc;
 
+// This publisher needs both capabilities. The application implements
+// them independently and need not import the binding.
+pub trait Handlers: Actions + Notifications {}
+impl<T: Actions + Notifications> Handlers for T {}
+
 #[derive(Clone)]
-pub struct Local(Arc<Routes<dyn Live>>);
+pub struct Local(Arc<Routes<dyn Handlers>>);
 
 impl Local {
     pub fn new() -> Self {
@@ -18,8 +26,8 @@ impl Local {
         &'a self,
         name: &str,
         td: &mut Value,
-        app: Arc<dyn Live>,
-    ) -> Result<Mount<'a, dyn Live>> {
+        app: Arc<dyn Handlers>,
+    ) -> Result<Mount<'a, dyn Handlers>> {
         for (section, op) in [
             (
                 "properties",
@@ -42,7 +50,7 @@ impl Local {
         self.0.insert(name, app)
     }
 
-    fn route<'a>(&self, href: &'a str, section: &str) -> Result<(Arc<dyn Live>, &'a str)> {
+    fn route<'a>(&self, href: &'a str, section: &str) -> Result<(Arc<dyn Handlers>, &'a str)> {
         let (name, path) = href
             .strip_prefix("fixture://")
             .and_then(|s| s.split_once('/'))
@@ -60,11 +68,11 @@ impl Binding for Local {
         &'a self,
         form: Form<'a>,
         input: &'a Value,
-    ) -> Result<Option<Work<'a, Invocation>>> {
+    ) -> Result<Option<BoxFuture<'a, Invocation>>> {
         // This fixture uses a single target for the whole action.
         if !super::plain_json(form)
-            || !form.offers("queryaction")?
-            || !form.offers("cancelaction")?
+            || !form.declares("queryaction")?
+            || !form.declares("cancelaction")?
         {
             return Ok(None);
         }
@@ -74,7 +82,10 @@ impl Binding for Local {
         })))
     }
 
-    fn listen<'a>(&'a self, form: Form<'a>) -> Result<Option<Work<'a, Box<dyn Feed>>>> {
+    fn listen<'a>(
+        &'a self,
+        form: Form<'a>,
+    ) -> Result<Option<BoxFuture<'a, Box<dyn Subscription>>>> {
         if !super::plain_json(form) {
             return Ok(None);
         }
@@ -82,11 +93,11 @@ impl Binding for Local {
             match form.op {
                 "observeproperty" => {
                     let (app, p) = self.route(form.href, "properties")?;
-                    app.watch(Watch::Property(p))
+                    app.watch(Source::Property(p))
                 }
                 "subscribeevent" => {
                     let (app, e) = self.route(form.href, "events")?;
-                    app.watch(Watch::Event(e))
+                    app.watch(Source::Event(e))
                 }
                 _ => Err(Error::Unsupported),
             }
