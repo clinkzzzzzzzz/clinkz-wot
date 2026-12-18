@@ -1,0 +1,393 @@
+//! Admission has no dependency on a Servient, installed protocols or credentials.
+use super::*;
+use crate::Target;
+
+pub struct Document {
+    pub bytes: Arc<[u8]>,
+    pub retrieved_from: Option<Name>,
+}
+
+pub struct Page {
+    pub documents: Vec<Document>,
+    pub next: Option<Name>,
+}
+
+/// Retrieval policy applies separately to every URL, including directory
+/// continuations. A discovery result confers no authority to interact.
+pub trait Discovery {
+    fn retrieve(&self, url: Name) -> BoxFuture<'_, Result<Document>>;
+    fn list(&self, directory_or_next: Name) -> BoxFuture<'_, Result<Page>>;
+}
+
+#[derive(Clone, Copy)]
+pub enum Edition {
+    Td10,
+    Td11,
+}
+
+/// Common source terms with original spelling, including nested extensions.
+/// The identity overlay owns the individual id, title, base and retrieval URI.
+pub struct Vocabulary {
+    pub root: Map<Value>,
+    pub contexts: Map<Value>,
+}
+
+pub struct Schema {
+    pub terms: Map<Value>,
+    pub alternatives: Vec<Schema>,
+    pub properties: Map<Schema>,
+    pub items: Vec<Schema>,
+    pub read_only: bool,
+    pub write_only: bool,
+}
+
+pub enum SecurityScheme {
+    Scheme {
+        scheme: Name,
+        parameters: Map<Value>,
+    },
+    AllOf(Vec<Name>),
+    OneOf(Vec<Name>),
+}
+
+pub struct Link {
+    pub href: Name,
+    pub rel: Name,
+    pub media_type: Option<Name>,
+}
+
+pub struct ExpectedResponse {
+    pub media_type: Name,
+    pub schema: Option<Name>,
+    pub success: bool,
+    pub terms: Map<Value>,
+}
+
+pub struct Form {
+    pub href: Name, // May be relative or templated until instance or call binding.
+    pub operations: Option<Vec<Operation>>,
+    pub media_type: Name,
+    pub coding: Option<Name>,
+    pub subprotocol: Option<Name>,
+    pub security: Option<Vec<Name>>,
+    pub scopes: Vec<Name>,
+    pub response: ExpectedResponse,
+    pub additional: Vec<ExpectedResponse>,
+    /// Protocol terms keyed by expanded IRI under this form's context.
+    pub terms: Map<Value>,
+}
+
+pub enum Affordance {
+    Property {
+        schema: Schema,
+        observable: bool,
+    },
+    Action {
+        input: Option<Schema>,
+        output: Option<Schema>,
+        safe: bool,
+        idempotent: bool,
+        synchronous: Option<bool>,
+    },
+    Event {
+        subscription: Option<Schema>,
+        data: Option<Schema>,
+        data_response: Option<Schema>,
+        cancellation: Option<Schema>,
+    },
+}
+
+pub struct Interaction {
+    pub kind: Affordance,
+    pub variables: Map<Schema>,
+    pub forms: Vec<Arc<Form>>,
+    pub terms: Map<Value>,
+}
+
+pub struct Interface {
+    pub edition: Edition,
+    pub vocabulary: Vocabulary,
+    pub profiles: Vec<Name>,
+    pub links: Vec<Link>,
+    pub schemas: Map<Schema>,
+    pub security_definitions: Map<SecurityScheme>,
+    pub security: Vec<Name>,
+    pub variables: Map<Schema>,
+    pub properties: Map<Interaction>,
+    pub actions: Map<Interaction>,
+    pub events: Map<Interaction>,
+    pub forms: Vec<Arc<Form>>,
+    operations: BTreeMap<Key, Vec<Arc<Form>>>,
+}
+
+impl Interface {
+    pub fn operations(&self) -> &BTreeMap<Key, Vec<Arc<Form>>> {
+        &self.operations
+    }
+
+    pub fn interaction(&self, key: &Key) -> Option<&Interaction> {
+        let name = key.name.as_ref()?;
+        match key.op.target() {
+            Target::Property => self.properties.get(name),
+            Target::Action => self.actions.get(name),
+            Target::Event => self.events.get(name),
+            Target::Thing => None,
+        }
+    }
+
+    pub fn variable(&self, key: &Key, name: &str) -> Option<&Schema> {
+        self.interaction(key)
+            .and_then(|a| a.variables.get(name))
+            .or_else(|| self.variables.get(name))
+    }
+
+    pub fn requirements<'a>(&'a self, form: &'a Form) -> &'a [Name] {
+        form.security.as_deref().unwrap_or(&self.security)
+    }
+
+    fn index(&mut self) -> Result<()> {
+        use Operation::*;
+        let mut index = BTreeMap::<Key, Vec<Arc<Form>>>::new();
+        let mut add = |name: Option<&Name>, target, forms: &[Arc<Form>], defaults: &[Operation]| {
+            for form in forms {
+                let ops = form.operations.as_deref().unwrap_or(defaults);
+                if ops.is_empty() {
+                    return Err(Failure::InvalidDescription);
+                }
+                for &op in ops {
+                    if op.target() != target {
+                        return Err(Failure::InvalidDescription);
+                    }
+                    index
+                        .entry(Key {
+                            op,
+                            name: name.cloned(),
+                        })
+                        .or_default()
+                        .push(form.clone());
+                }
+            }
+            Ok(())
+        };
+        for (name, a) in &self.properties {
+            let Affordance::Property { schema, .. } = &a.kind else {
+                return Err(Failure::InvalidDescription);
+            };
+            let defaults: &[Operation] = match (schema.read_only, schema.write_only) {
+                (true, false) => &[ReadProperty],
+                (false, true) => &[WriteProperty],
+                (false, false) => &[ReadProperty, WriteProperty],
+                (true, true) => return Err(Failure::InvalidDescription),
+            };
+            add(Some(name), Target::Property, &a.forms, defaults)?;
+        }
+        for (name, a) in &self.actions {
+            add(Some(name), Target::Action, &a.forms, &[InvokeAction])?;
+        }
+        for (name, a) in &self.events {
+            add(
+                Some(name),
+                Target::Event,
+                &a.forms,
+                &[SubscribeEvent, UnsubscribeEvent],
+            )?;
+        }
+        add(None, Target::Thing, &self.forms, &[])?;
+        self.operations = index;
+        Ok(())
+    }
+}
+
+/// Only these fields may vary in the fast path for a homogeneous fleet.
+/// All relative references are interpreted with this instance's base.
+#[derive(Clone)]
+pub struct Identity {
+    pub id: Option<Name>,
+    pub title: Name,
+    pub base: Option<Name>,
+    pub retrieved_from: Option<Name>,
+}
+
+impl Identity {
+    pub fn base_scheme(&self) -> Option<&str> {
+        self.base
+            .as_deref()
+            .or(self.retrieved_from.as_deref())
+            .and_then(|uri| uri.split_once(':'))
+            .map(|(scheme, _)| scheme)
+    }
+}
+
+#[derive(Clone)]
+pub struct ThingDescription {
+    pub(crate) interface: Arc<Interface>,
+    pub(crate) identity: Identity,
+}
+
+impl ThingDescription {
+    pub fn interface(&self) -> &Interface {
+        &self.interface
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        todo!("serialize preserved terms, overlaying only the instance fields")
+    }
+
+    /// Share syntax and semantics by construction. A changed form, schema,
+    /// security choice or context needs fresh admission, even with the same model ID.
+    pub fn with_identity(&self, identity: Identity) -> Result<Self> {
+        validate_identity(&self.interface, &identity)?;
+        Ok(Self {
+            interface: self.interface.clone(),
+            identity,
+        })
+    }
+}
+
+pub struct ThingModel {
+    partial: Map<Value>,
+    origin: Option<Name>,
+}
+
+impl ThingModel {
+    pub fn terms(&self) -> &Map<Value> {
+        &self.partial
+    }
+}
+
+pub struct InstanceSpec {
+    pub substitutions: Map<Value>,
+    pub optional_affordances: Vec<Name>,
+    pub communication: Vec<Map<Value>>,
+}
+
+pub struct Processor {
+    pub max_document_bytes: usize,
+    pub max_depth: usize,
+    pub contexts: Map<Value>,
+    pub models: Map<ThingModel>,
+}
+
+impl Processor {
+    pub fn admit(&self, input: Document) -> Result<ThingDescription> {
+        self.interpret(self.parse(&input.bytes)?, input.retrieved_from)
+    }
+
+    pub fn model(&self, input: Document) -> Result<ThingModel> {
+        let partial = self.parse(&input.bytes)?;
+        self.validate_model(&partial)?;
+        Ok(ThingModel {
+            partial,
+            origin: input.retrieved_from,
+        })
+    }
+
+    pub fn instantiate(
+        &self,
+        model: &ThingModel,
+        instance: InstanceSpec,
+    ) -> Result<ThingDescription> {
+        let expanded = self.expand(&model.partial, model.origin.as_deref())?;
+        let partial = specialize(
+            expanded,
+            instance.substitutions,
+            instance.optional_affordances,
+        )?;
+        let complete = complete(partial, instance.communication)?;
+        self.interpret(complete, None)
+    }
+
+    fn interpret(&self, root: Map<Value>, origin: Option<Name>) -> Result<ThingDescription> {
+        let (mut interface, identity) = self.project(root, origin)?;
+        interface.index()?;
+        validate_graph(&interface)?;
+        validate_identity(&interface, &identity)?;
+        Ok(ThingDescription {
+            interface: Arc::new(interface),
+            identity,
+        })
+    }
+
+    fn parse(&self, bytes: &[u8]) -> Result<Map<Value>> {
+        if bytes.len() > self.max_document_bytes {
+            return Err(Failure::Capacity);
+        }
+        todo!("strict JSON, duplicate keys, depth and numeric precision")
+    }
+
+    fn project(&self, root: Map<Value>, origin: Option<Name>) -> Result<(Interface, Identity)> {
+        todo!(
+            "recognize edition and contexts, check all required terms and types, project every section and apply edition defaults including response media and success"
+        )
+    }
+
+    fn validate_model(&self, partial: &Map<Value>) -> Result<()> {
+        todo!("TM grammar including optional pointers and placeholders")
+    }
+
+    fn expand(&self, model: &Map<Value>, origin: Option<&str>) -> Result<Map<Value>> {
+        todo!(
+            "resolve tm:extends and tm:ref from the supplied catalog, retain contexts, reject cycles, apply merge patches"
+        )
+    }
+}
+
+fn specialize(
+    model: Map<Value>,
+    substitutions: Map<Value>,
+    optional: Vec<Name>,
+) -> Result<Map<Value>> {
+    todo!("retain required and selected affordances, substitute values, remove TM markers")
+}
+
+fn complete(partial: Map<Value>, communication: Vec<Map<Value>>) -> Result<Map<Value>> {
+    todo!("fill missing forms and security from publisher contributions or provisioning")
+}
+
+fn validate_graph(interface: &Interface) -> Result<()> {
+    if interface.security.is_empty() {
+        return Err(Failure::InvalidDescription);
+    }
+    for names in std::iter::once(&interface.security).chain(
+        interface
+            .security_definitions
+            .values()
+            .filter_map(|s| match s {
+                SecurityScheme::OneOf(v) | SecurityScheme::AllOf(v) => Some(v),
+                _ => None,
+            }),
+    ) {
+        for name in names {
+            if !interface.security_definitions.contains_key(name) {
+                return Err(Failure::InvalidDescription);
+            }
+        }
+    }
+    for forms in interface.operations.values() {
+        for form in forms {
+            for name in interface.requirements(form) {
+                if !interface.security_definitions.contains_key(name) {
+                    return Err(Failure::InvalidDescription);
+                }
+            }
+            for response in &form.additional {
+                if let Some(schema) = &response.schema
+                    && !interface.schemas.contains_key(schema)
+                {
+                    return Err(Failure::InvalidDescription);
+                }
+            }
+        }
+    }
+    todo!(
+        "check schema constraints, URI template declarations, presence and access flags on every affordance and cycles in all security definitions"
+    )
+}
+
+fn validate_identity(interface: &Interface, identity: &Identity) -> Result<()> {
+    todo!(
+        "check instance fields and resolution of relative references against base and retrieval URI"
+    )
+}
