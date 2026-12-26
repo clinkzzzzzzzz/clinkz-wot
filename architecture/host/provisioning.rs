@@ -3,7 +3,7 @@
 use super::description::Form;
 use super::*;
 use crate::provisioned::{Image, Route};
-use crate::{FormOp, Role};
+use crate::{Answers, FormOp, Role};
 
 /// Target-specific input for one effective operation on one Form. The
 /// description supplies endpoints, extension vocabulary and referenced terms.
@@ -22,7 +22,8 @@ pub trait Translator {
     /// Qualify the complete operation including schemas, security alternatives
     /// and facilities before translating. Retain target key slots privately.
     fn translate(&self, input: Input<'_>) -> Result<Option<Self::Code>>;
-    fn continues(&self, code: &Self::Code) -> bool;
+    /// Producer code describes the actual application's answer set.
+    fn answers(&self, code: &Self::Code) -> Answers;
     /// Each accepted control must work together with all other accepted
     /// controls of this start. Encode any joint profile in the typed Code.
     fn connects(&self, start: &Self::Code, control: &Self::Code) -> bool;
@@ -60,9 +61,22 @@ pub fn generate<'a, T: Translator>(
     let mut routes = vec![];
     for (key, form) in td.operations() {
         if let Some(code) = target.translate(Input { role, key, form })? {
+            let answers = target.answers(&code);
+            if !answers.possible(key.op)
+                || (answers.continues()
+                    && matches!(
+                        form.affordance().map(|a| &a.kind),
+                        Some(description::AffordanceKind::Action {
+                            synchronous: Some(true),
+                            ..
+                        })
+                    ))
+            {
+                continue;
+            }
             routes.push(Route {
                 declaration: form.declaration(key.op),
-                continues: target.continues(&code),
+                answers,
                 code,
             });
         }
@@ -103,7 +117,9 @@ fn select<T: Translator>(compiled: &mut Compiled<'_, T::Code>, target: &T) {
                 continue;
             }
             let Some(j) = routes.iter().position(|r| {
-                start.continues && related(&r.declaration) && target.connects(&start.code, &r.code)
+                start.answers.continues()
+                    && related(&r.declaration)
+                    && target.connects(&start.code, &r.code)
             }) else {
                 continue 'start;
             };
@@ -115,4 +131,17 @@ fn select<T: Translator>(compiled: &mut Compiled<'_, T::Code>, target: &T) {
     }
     let mut keep = keep.into_iter();
     compiled.routes.retain(|_| keep.next().unwrap());
+}
+
+/// Check the emitted declarations against the independent admitted TD.
+/// Target tests must also verify Code, string storage and security slots.
+pub fn audit<C>(td: &ThingDescription, image: &Image<'_, C>) -> Result<()> {
+    if !td
+        .operations()
+        .map(|(key, form)| form.declaration(key.op))
+        .eq(image.declarations.iter().copied())
+    {
+        return Err(Failure::InvalidDescription);
+    }
+    Ok(())
 }

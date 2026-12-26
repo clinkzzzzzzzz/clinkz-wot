@@ -25,11 +25,12 @@ pub async fn read<B: Client>(
         scratch: &mut scratch,
     };
     let mut read = Interaction::begin(thing, Some(property), Operation::ReadProperty, buffers)?;
-    core::future::poll_fn(|cx| read.poll(cx)).await
+    core::future::poll_fn(|cx| read.poll(cx)).await.outcome
 }
 
 /// This board has space for two application states and their reply paths.
-/// The main loop drives accept and advance with reusable packet buffers.
+/// Poll drive, advance, response intake and accept fairly with reusable
+/// buffers. A full intake needs a handler completion. Keep driving the SDK.
 pub fn expose<'a, S: Server, A: Behavior<S::Peer, S::Continuation>>(
     image: Image<'a, S::Code>,
     server: S,

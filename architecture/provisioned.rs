@@ -1,7 +1,8 @@
 //! A statically composed deployment. Provisioning projects the same admitted
 //! operations into flash or caller storage. No TD parser or heap on this path.
 use crate::{
-    ActionState, Coordinate, Error, Failure, FormOp, Operation, Outcome, Role, Termination, linked,
+    ActionState, Answers, Branch, Coordinate, Error, Failure, FormOp, Operation, Outcome, Role,
+    Termination, linked,
 };
 use core::task::{Context, Poll};
 
@@ -15,7 +16,7 @@ pub struct Image<'a, C> {
 
 pub struct Route<'a, C> {
     pub declaration: FormOp<'a>,
-    pub continues: bool,
+    pub answers: Answers,
     pub code: C,
 }
 
@@ -44,8 +45,7 @@ impl<C> Image<'_, C> {
         }
         for (i, route) in routes.iter().enumerate() {
             let op = route.declaration.op;
-            if (op.subscription() && !route.continues)
-                || (route.continues && !op.subscription() && op != Operation::InvokeAction)
+            if !route.answers.possible(op)
                 || !declared.clone().any(|op| op == route.declaration)
                 || !supports(route)
             {
@@ -62,7 +62,7 @@ impl<C> Image<'_, C> {
         if !linked(
             routes.iter(),
             |r| r.declaration,
-            |r| r.continues,
+            |r| r.answers.continues(),
             |a, b| connects(&a.code, &b.code),
         ) {
             return Err(Failure::Unsupported);
@@ -96,7 +96,7 @@ impl<'a, B: Client> Instance<'a, B> {
         })
     }
 
-    fn route(&self, name: Option<&str>, op: Operation) -> Result<&Route<'a, B::Code>, Failure> {
+    pub fn route(&self, name: Option<&str>, op: Operation) -> Result<&Route<'a, B::Code>, Failure> {
         self.routes
             .iter()
             .find(|r| r.declaration.name == name && r.declaration.op == op)
@@ -126,16 +126,30 @@ pub enum Update {
     },
     Notification {
         member: usize, // image member index
+        // The target representation includes the source when needed.
         bytes: usize,
         reply_available: bool,
     },
+}
+
+/// Scoped to this work. Serial zero is the start and its notifications.
+/// The driver must also distinguish different work using the same native slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub op: Operation,
+    pub serial: u32,
+}
+pub struct Report {
+    pub attempt: Attempt,
+    pub outcome: Outcome<Update>,
 }
 
 /// A concrete exchange borrows the buffers and owns its token or slot.
 /// Drop detaches the caller. Any unfinished deregistration must fit in the
 /// driver's own reserved storage and cannot retain the borrowed buffers.
 pub trait Exchange {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Update>>;
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Report>;
+    /// Keep these bytes stable until the next mutable call.
     fn output(&self) -> &[u8];
     fn respond(&mut self, data: &[u8]) -> Outcome<()>;
 }
@@ -150,11 +164,20 @@ pub trait Client {
         Self: 'a;
 
     fn supports(&self, peer: &Self::Peer, route: &Route<'_, Self::Code>) -> bool;
+    /// Compatible with every token of this start and its other controls.
     fn connects(&self, peer: &Self::Peer, start: &Self::Code, control: &Self::Code) -> bool;
 
     /// A statically composed adapter can route a control to another binding
     /// using the original work's typed continuation and its selected code.
-    fn control(&self, work: &mut Self::Work<'_>, code: &Self::Code, input: &[u8]) -> Outcome<()>;
+    /// A successful submission owes one report, including on later failure.
+    /// A synchronous error ends that attempt. Keep its native state separate.
+    fn control(
+        &self,
+        work: &mut Self::Work<'_>,
+        attempt: Attempt,
+        code: &Self::Code,
+        input: &[u8],
+    ) -> Outcome<()>;
     fn start<'a>(
         &'a self,
         peer: &'a Self::Peer,
@@ -167,6 +190,9 @@ pub struct Interaction<'a, B: Client + 'a> {
     instance: &'a Instance<'a, B>,
     original: &'a Route<'a, B::Code>,
     work: B::Work<'a>,
+    serial: u32,
+    outstanding: Option<Attempt>,
+    disclosed: usize,
     reply_available: bool,
 }
 
@@ -188,55 +214,131 @@ impl<'a, B: Client> Interaction<'a, B> {
             instance,
             original,
             work,
+            serial: 0,
+            outstanding: None,
+            disclosed: 0,
             reply_available: false,
         })
     }
 
-    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Update>> {
-        // One borrowed occurrence at a time. A new poll abandons any unused
-        // reply. Work retains the original native token and checks expiry.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Report> {
         self.reply_available = false;
-        let next = core::task::ready!(self.work.poll(cx))?;
-        if let Update::Notification {
-            reply_available, ..
-        } = &next
-        {
-            let op = self.original.declaration.op;
-            if !op.subscription()
-                || (*reply_available
-                    && !matches!(
-                        op,
-                        Operation::SubscribeEvent | Operation::SubscribeAllEvents
-                    ))
-            {
-                return Poll::Ready(Err(Error::accepted(Failure::InvalidData)));
+        self.disclosed = 0;
+        let Report { attempt, outcome } = core::task::ready!(self.work.poll(cx));
+        let outcome = self.receive(attempt, outcome);
+        Poll::Ready(Report { attempt, outcome })
+    }
+
+    fn receive(&mut self, attempt: Attempt, outcome: Outcome<Update>) -> Outcome<Update> {
+        let start = self.original.declaration;
+        let path = if attempt
+            == (Attempt {
+                op: start.op,
+                serial: 0,
+            }) {
+            start
+        } else if self.outstanding == Some(attempt) {
+            self.outstanding = None;
+            self.instance
+                .route(start.name, attempt.op)
+                .map_err(Error::accepted)?
+                .declaration
+        } else {
+            // Keep the actual tag. A stale completion can never settle another attempt.
+            return Err(Error::accepted(Failure::Conflict));
+        };
+        let invalid = || Error::accepted(Failure::InvalidData);
+        let next = outcome.map_err(|e| {
+            if e.response.is_some_and(|r| r.form != path.form) {
+                Error {
+                    cause: Failure::InvalidData,
+                    response: None,
+                    ..e
+                }
+            } else {
+                e
             }
-            self.reply_available = *reply_available;
+        })?;
+        let (response, len) = match &next {
+            Update::Notification {
+                reply_available,
+                bytes,
+                ..
+            } if path.op.subscription() => {
+                if *reply_available
+                    && !matches!(
+                        path.op,
+                        Operation::SubscribeEvent | Operation::SubscribeAllEvents
+                    )
+                {
+                    return Err(invalid());
+                }
+                (None, *bytes)
+            }
+            Update::Reply { response, bytes } => (Some(*response), *bytes),
+            Update::Action {
+                response, bytes, ..
+            } if matches!(
+                path.op,
+                Operation::InvokeAction | Operation::QueryAction | Operation::CancelAction
+            ) =>
+            {
+                (Some(*response), *bytes)
+            }
+            Update::Stopped { response, .. } if path.op.primary().subscription() => (*response, 0),
+            _ => return Err(invalid()),
+        };
+        if response.is_some_and(|r| r.form != path.form) || len > self.work.output().len() {
+            return Err(invalid());
         }
-        Poll::Ready(Ok(next))
+        self.disclosed = len;
+        self.reply_available = matches!(
+            next,
+            Update::Notification {
+                reply_available: true,
+                ..
+            }
+        );
+        Ok(next)
     }
 
     pub fn output(&self) -> &[u8] {
-        self.work.output()
+        &self.work.output()[..self.disclosed]
     }
 
-    pub fn control(&mut self, op: Operation, input: &[u8]) -> Outcome<()> {
+    /// Serialize controls within one interaction. Start traffic may interleave.
+    pub fn control(&mut self, op: Operation, input: &[u8]) -> Outcome<Attempt> {
         if !self.original.declaration.op.controls().contains(&op) {
             return Err(Error::before(Failure::Unsupported));
+        }
+        if self.outstanding.is_some() {
+            return Err(Error::before(Failure::Conflict));
         }
         let control = self
             .instance
             .route(self.original.declaration.name, op)
             .map_err(Error::before)?;
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .ok_or(Error::before(Failure::Capacity))?;
+        let attempt = Attempt {
+            op,
+            serial: self.serial,
+        };
+        self.disclosed = 0;
         self.instance
             .client
-            .control(&mut self.work, &control.code, input)
+            .control(&mut self.work, attempt, &control.code, input)?;
+        self.outstanding = Some(attempt);
+        Ok(attempt)
     }
 
     pub fn respond(&mut self, data: &[u8]) -> Outcome<()> {
         if !core::mem::take(&mut self.reply_available) {
             return Err(Error::before(Failure::Unsupported));
         }
+        self.disclosed = 0;
         self.work.respond(data)
     }
 }
@@ -253,12 +355,41 @@ pub struct Inbound<P, R, T> {
 
 pub type InboundPoll<P, R, T> = Poll<Result<Inbound<P, R, T>, Failure>>;
 
+/// Transfer a newly issued job or membership to the native service before
+/// disclosing its identifier. Its lifetime is independent of a pending slot.
+pub struct Completion<T> {
+    pub response: Coordinate,
+    pub bytes: usize,
+    pub issued: Option<T>,
+}
+
+/// The server validates the canonical source and maps it to memberships.
+/// A response ticket is scoped to this emission, including across slot reuse.
+pub struct Emission<'a, E> {
+    pub member: &'a str,
+    pub event: bool,
+    pub resource: &'a [u8],
+    pub value: &'a [u8],
+    pub responses: Option<E>,
+}
+
+pub struct DataResponse<E, P> {
+    pub emission: E,
+    pub peer: P,
+    pub bytes: Outcome<usize>,
+}
+
 pub trait Server {
     type Code;
     type Peer;
     type Reply;
     type Continuation;
+    type Ticket;
+    /// Advance protocol work even when no new request can be accepted.
+    /// A separately driven implementation can register its waker here.
+    fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Failure>>;
     fn supports(&self, route: &Route<'_, Self::Code>) -> bool;
+    /// Same universal correlation promise as Client::connects.
     fn connects(&self, start: &Self::Code, control: &Self::Code) -> bool;
     /// Own all route reservations or roll back on failure. Drop withdraws.
     fn mount(&mut self, routes: &[Route<'_, Self::Code>]) -> Result<(), Failure>;
@@ -276,14 +407,21 @@ pub trait Server {
         original: Self::Reply,
         code: &Self::Code,
         response: Coordinate,
+        issued: Option<Self::Continuation>,
         value: &[u8],
     ) -> Outcome<()>;
-    fn publish(&mut self, code: &Self::Code, member: &str, value: &[u8]) -> Outcome<()>;
+    fn publish(&mut self, code: &Self::Code, emission: &Emission<'_, Self::Ticket>) -> Outcome<()>;
+    /// Verify original registration, actual respondent, expiry and schema.
+    fn poll_response(
+        &mut self,
+        cx: &mut Context<'_>,
+        storage: &mut [u8],
+    ) -> Poll<DataResponse<Self::Ticket, Self::Peer>>;
 }
 
 pub trait Behavior<P, T> {
     type Work;
-    fn supports(&self, operation: FormOp<'_>) -> bool;
+    fn answers(&self, operation: FormOp<'_>) -> Option<Answers>;
     fn begin(
         &mut self,
         peer: P,
@@ -296,7 +434,7 @@ pub trait Behavior<P, T> {
         work: &mut Self::Work,
         cx: &mut Context<'_>,
         output: &mut [u8],
-    ) -> Poll<Result<(Coordinate, usize), Failure>>;
+    ) -> Poll<Result<Completion<T>, Failure>>;
 }
 
 pub enum IngressError {
@@ -319,6 +457,7 @@ pub struct Exposure<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const 
     routes: &'a [Route<'a, S::Code>],
     server: S,
     application: A,
+    cursor: usize,
 }
 
 impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Exposure<'a, S, A, N> {
@@ -333,7 +472,7 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         let routes = image.routes;
         image.qualify(
             Role::Producer,
-            |r| server.supports(r) && application.supports(r.declaration),
+            |r| server.supports(r) && application.answers(r.declaration) == Some(r.answers),
             |a, b| server.connects(a, b),
         )?;
         server.mount(routes)?;
@@ -342,7 +481,12 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
             routes,
             server,
             application,
+            cursor: 0,
         })
+    }
+
+    pub fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Failure>> {
+        self.server.drive(cx)
     }
 
     pub fn accept(
@@ -386,12 +530,25 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         cx: &mut Context<'_>,
         output: &mut [u8],
     ) -> Poll<Result<(), IngressError>> {
-        for slot in &mut self.pending {
+        for offset in 0..N {
+            let index = (self.cursor + offset) % N;
+            let slot = &mut self.pending[index];
             let Some(request) = slot else { continue };
             if let Poll::Ready(result) = self.application.poll(&mut request.work, cx, output) {
                 let done = slot.take().unwrap();
-                let (selected, len) = result.map_err(IngressError::Handler)?;
-                if selected.form != self.routes[done.route].declaration.form || len > output.len() {
+                self.cursor = (index + 1) % N;
+                let Completion {
+                    response: selected,
+                    bytes: len,
+                    issued,
+                } = result.map_err(IngressError::Handler)?;
+                let route = &self.routes[done.route];
+                let negative = matches!(selected.branch, Branch::Additional { success: false, .. });
+                if selected.form != route.declaration.form
+                    || len > output.len()
+                    || (issued.is_some() && (negative || !route.answers.continues()))
+                    || (!negative && route.answers == Answers::Continue && issued.is_none())
+                {
                     return Poll::Ready(Err(IngressError::InvalidReply { selected }));
                 }
                 return Poll::Ready(
@@ -400,6 +557,7 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
                             done.reply,
                             &self.routes[done.route].code,
                             selected,
+                            issued,
                             &output[..len],
                         )
                         .map_err(|error| IngressError::Delivery { selected, error }),
@@ -412,18 +570,19 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
     /// The server maps the application's bytes separately for each route.
     pub fn publish(
         &mut self,
-        member: &str,
-        event: bool,
-        value: &[u8],
+        emission: &Emission<'_, S::Ticket>,
         mut report: impl FnMut(FormOp<'_>, Outcome<()>),
     ) -> Result<(), Failure> {
+        if !emission.event && emission.responses.is_some() {
+            return Err(Failure::InvalidData);
+        }
         let mut found = false;
         for route in self.routes {
-            if route.declaration.delivers(member, event) {
+            if route.declaration.delivers(emission.member, emission.event) {
                 found = true;
                 report(
                     route.declaration,
-                    self.server.publish(&route.code, member, value),
+                    self.server.publish(&route.code, emission),
                 );
             }
         }
@@ -432,5 +591,17 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
         } else {
             Err(Failure::Unsupported)
         }
+    }
+
+    pub fn poll_response(
+        &mut self,
+        cx: &mut Context<'_>,
+        storage: &mut [u8],
+    ) -> Poll<DataResponse<S::Ticket, S::Peer>> {
+        let mut response = core::task::ready!(self.server.poll_response(cx, storage));
+        if response.bytes.is_ok_and(|n| n > storage.len()) {
+            response.bytes = Err(Error::accepted(Failure::InvalidData));
+        }
+        Poll::Ready(response)
     }
 }

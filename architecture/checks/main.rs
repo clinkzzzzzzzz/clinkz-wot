@@ -20,6 +20,7 @@ use wot::{
     },
 };
 
+mod device;
 mod publication;
 mod requests;
 mod routing;

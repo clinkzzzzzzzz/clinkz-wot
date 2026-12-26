@@ -352,5 +352,6 @@ pub fn provision<T: wot::host::provisioning::Translator>(
     emit: impl FnOnce(wot::provisioned::Image<'_, T::Code>) -> Result<()>,
 ) -> Result<()> {
     let compiled = wot::host::provisioning::generate(td, role, board)?;
+    wot::host::provisioning::audit(td, &compiled.image())?;
     emit(compiled.image())
 }

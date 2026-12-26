@@ -700,8 +700,12 @@ impl provisioning::Translator for Board {
     fn translate(&self, input: provisioning::Input<'_>) -> Result<Option<Operation>> {
         Ok((input.form.href() != "unsupported").then_some(input.key.op))
     }
-    fn continues(&self, op: &Operation) -> bool {
-        op.subscription()
+    fn answers(&self, op: &Operation) -> Answers {
+        if op.subscription() {
+            Answers::Continue
+        } else {
+            Answers::Finish
+        }
     }
     fn connects(&self, start: &Operation, control: &Operation) -> bool {
         start.controls().contains(control)
@@ -718,6 +722,17 @@ fn provisioning_counts_declined_alternatives_and_default_controls() {
         provisioning::generate(&td, Role::Producer, &Board),
         Err(Failure::Unsupported)
     ));
+    let mut image = code.image();
+    provisioning::audit(&td, &image).unwrap();
+    // Removing a declined Form from the declarations escapes route-only checks.
+    image.declarations = &image.declarations[1..];
+    image
+        .qualify(Role::Consumer, |_| true, |_, _| true)
+        .unwrap();
+    assert_eq!(
+        provisioning::audit(&td, &image),
+        Err(Failure::InvalidDescription)
+    );
     let mut image = code.image();
     image.routes = &image.routes[..1];
     assert!(
@@ -864,14 +879,20 @@ fn completing_a_partial_form_preserves_alternatives_and_scope() {
 #[test]
 fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
     use crate::{Outcome, provisioned as device};
-    struct Work;
+    struct Work(Operation);
     impl device::Exchange for Work {
-        fn poll(&mut self, _: &mut Context<'_>) -> Poll<Outcome<device::Update>> {
-            Poll::Ready(Ok(device::Update::Notification {
-                member: 0,
-                bytes: 0,
-                reply_available: true,
-            }))
+        fn poll(&mut self, _: &mut Context<'_>) -> Poll<device::Report> {
+            Poll::Ready(device::Report {
+                attempt: device::Attempt {
+                    op: self.0,
+                    serial: 0,
+                },
+                outcome: Ok(device::Update::Notification {
+                    member: 0,
+                    bytes: 0,
+                    reply_available: true,
+                }),
+            })
         }
         fn output(&self) -> &[u8] {
             &[]
@@ -891,16 +912,22 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         fn connects(&self, _: &(), _: &Operation, _: &Operation) -> bool {
             true
         }
-        fn control(&self, _: &mut Work, _: &Operation, _: &[u8]) -> Outcome<()> {
+        fn control(
+            &self,
+            _: &mut Work,
+            _: device::Attempt,
+            _: &Operation,
+            _: &[u8],
+        ) -> Outcome<()> {
             Ok(())
         }
         fn start<'a>(
             &'a self,
             _: &'a (),
-            _: &'a Operation,
+            op: &'a Operation,
             _: device::Buffers<'a>,
         ) -> Outcome<Self::Work<'a>> {
-            Ok(Work)
+            Ok(Work(*op))
         }
     }
     let td = td(&[
@@ -918,9 +945,18 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         let mut pending = device::Interaction::begin(&instance, Some("x"), op, buffers).unwrap();
         let update = pending.poll(&mut Context::from_waker(Waker::noop()));
         if op == ObserveProperty {
-            assert!(matches!(update, Poll::Ready(Err(_))));
+            assert!(matches!(
+                update,
+                Poll::Ready(device::Report {
+                    outcome: Err(_),
+                    ..
+                })
+            ));
         } else {
-            assert!(matches!(update, Poll::Ready(Ok(_))));
+            assert!(matches!(
+                update,
+                Poll::Ready(device::Report { outcome: Ok(_), .. })
+            ));
             pending.respond(&[]).unwrap();
         }
         assert!(pending.respond(&[]).is_err());
