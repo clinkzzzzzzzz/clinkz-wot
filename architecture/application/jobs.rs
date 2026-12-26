@@ -34,6 +34,9 @@ pub trait HttpCancel: Send + Sync {
 }
 
 pub struct JobProfile {
+    /// This private convention authenticates the returned location separately
+    /// from the body. Verify the actual association before retaining it.
+    pub verify_location: fn(&Exchange, &str, &str) -> Result<()>,
     pub profile: Name,
     pub invoke: Name,
     pub query: Name,
@@ -75,12 +78,19 @@ impl ActionProfile for JobProfile {
         }
         Ok(true)
     }
-    fn retain(self: Arc<Self>, uri: Name, account: Name) -> Box<dyn ActionControl> {
-        Box::new(RemoteJob {
+    fn retain(
+        self: Arc<Self>,
+        call: &Exchange,
+        uri: Name,
+        account: Name,
+        _: Option<&Reply>,
+    ) -> Result<Control> {
+        (self.verify_location)(call, &account, &uri)?;
+        Ok(Control::Independent(Box::new(RemoteJob {
             profile: self,
             uri,
             account,
-        })
+        })))
     }
 }
 

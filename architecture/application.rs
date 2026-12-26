@@ -6,9 +6,9 @@ use wot::host::{
     Behavior, BoxFuture, Branch, Builder, ConsumedThing, Consumer, Error, ExposedThing, Key, Map,
     Name, Options, Outcome, Peer, Processor, Producer, Reply, Request, Result, Revoker, Scope,
     Servient, ThingDescription, ThingModel, Value,
-    binding::{Codec, PreparedForm},
+    binding::{Answers, Codec, PreparedForm},
     consumer::Response,
-    description::{Choices, Discovery, Draft},
+    description::{self, Choices, Discovery, Draft},
     preparation::PreparedConsumer,
     producer::Handled,
 };
@@ -174,23 +174,26 @@ pub async fn receive_one(
 pub struct Fleet<'a> {
     consumer: &'a Consumer,
     prototype: ThingDescription,
-    prepared: PreparedConsumer,
 }
 
 impl<'a> Fleet<'a> {
-    pub fn new(consumer: &'a Consumer, td: ThingDescription) -> Result<Self> {
-        Ok(Self {
+    pub fn new(consumer: &'a Consumer, prototype: ThingDescription) -> Self {
+        Self {
             consumer,
-            prepared: consumer.prepare(&td)?,
-            prototype: td,
-        })
+            prototype,
+        }
     }
-    pub fn open(&self) -> Result<ConsumedThing> {
-        self.consumer.attach(&self.prepared)
+    /// Optional for repeated, unconstrained use. Independent openings do
+    /// not depend on this deployment accepting an unconstrained template.
+    pub fn prepare(&self) -> Result<PreparedConsumer> {
+        self.consumer.prepare(&self.prototype)
     }
     pub fn meter(&self, id: Value) -> Result<ConsumedThing> {
         let mut fixed = self.prototype.fixed();
         fixed.set(Scope::Thing, "meter".into(), id)?;
+        for (key, _) in self.prototype.operations() {
+            fixed.require(key.clone(), Scope::Thing, "meter".into())?;
+        }
         self.consumer.consume_fixed(fixed)
     }
     /// A separate device description gets independent admission and a fresh
@@ -217,26 +220,56 @@ impl<'a> Fleet<'a> {
 pub struct Gateway {
     pub may_read: fn(&Peer, &str) -> bool,
     pub upstream: Arc<ConsumedThing>,
-    pub names: Map<Name>,
+    pub exports: Map<Export>,
     /// Application diagnostic sink. Preserve this leg without disclosing
     /// upstream branches to a caller using a different TD.
     pub observe_upstream: fn(&Outcome<Reply>),
 }
 
+/// The deployment explicitly approves these field meanings and service
+/// accounts. A missing field selects a scalar. Never relay a whole object.
+pub struct Export {
+    pub upstream: Name,
+    pub field: Option<Name>,
+}
+
+fn readable(form: description::Form<'_>) -> Option<&description::Schema> {
+    let description::AffordanceKind::Property { schema, .. } = &form.affordance()?.kind else {
+        return None;
+    };
+    (form.additional.is_empty() && form.variables().is_empty() && !schema.write_only)
+        .then_some(schema)
+}
+
 impl Behavior for Gateway {
-    fn supports(&self, path: &wot::host::binding::PreparedForm) -> bool {
-        let key = path.key();
-        if !path.form().additional.is_empty() {
-            return false;
+    fn answers(&self, path: &PreparedForm) -> Option<Answers> {
+        if path.key().op != Operation::ReadProperty {
+            return None;
         }
-        key.op == Operation::ReadProperty
-            && key.name.as_ref().is_some_and(|n| {
-                self.names.get(n).is_some_and(|upstream| {
-                    self.upstream.description().operations().any(|(key, _)| {
-                        key == &Key::named(Operation::ReadProperty, upstream.clone())
-                    })
-                })
-            })
+        let export = self.exports.get(path.key().name.as_ref()?)?;
+        let selected = self.upstream.selected(&Key::named(
+            Operation::ReadProperty,
+            export.upstream.clone(),
+        ))?;
+        let source = readable(selected.form())?;
+        let source = match &export.field {
+            Some(name) => {
+                if !source
+                    .required_fields()?
+                    .contains(&Value::Text(name.clone()))
+                {
+                    return None;
+                }
+                source.properties.get(name)?
+            }
+            None => source,
+        };
+        let local = readable(path.form())?;
+        (source.string_with_unit()
+            && !source.write_only
+            && source.terms == local.terms
+            && local.string_with_unit())
+        .then_some(Answers::Finish)
     }
 
     fn handle<'a>(
@@ -244,7 +277,7 @@ impl Behavior for Gateway {
         caller: &'a Peer,
         path: &'a PreparedForm,
         request: &'a Request,
-        mut options: Options,
+        options: Options,
     ) -> BoxFuture<'a, Result<Handled>> {
         Box::pin(async move {
             let Request::Read(local) = request else {
@@ -253,9 +286,8 @@ impl Behavior for Gateway {
             if !(self.may_read)(caller, local) {
                 return Err(Failure::Denied);
             }
-            let name = self.names.get(local).ok_or(Failure::Unsupported)?;
-            options.variables.clear();
-            let upstream = self.upstream.read(name.clone(), options).await;
+            let export = self.exports.get(local).ok_or(Failure::Unsupported)?;
+            let upstream = self.upstream.read(export.upstream.clone(), options).await;
             (self.observe_upstream)(&upstream);
             let reply = upstream.map_err(|e| e.cause)?;
             if !matches!(reply.response.branch(), Branch::Primary) {
@@ -265,7 +297,13 @@ impl Behavior for Gateway {
             // against the downstream schema and tracks reply delivery separately.
             Ok(Handled::Finished(Reply {
                 response: path.response(None)?,
-                value: reply.value,
+                value: match (&export.field, reply.value) {
+                    (None, Some(value @ Value::Text(_))) => Some(value),
+                    (Some(name), Some(Value::Object(mut fields))) => {
+                        Some(fields.remove(name).ok_or(Failure::InvalidData)?)
+                    }
+                    _ => return Err(Failure::InvalidData),
+                },
             }))
         })
     }

@@ -4,7 +4,15 @@ use super::*;
 /// controls. It must qualify the tuple under the same service association.
 pub trait ActionProfile: Send + Sync {
     fn supports(&self, family: &Family<'_>, account: &Name) -> Result<bool>;
-    fn retain(self: Arc<Self>, uri: Name, account: Name) -> Box<dyn ActionControl>;
+    /// Check the actual account, original invocation, response evidence and
+    /// audience. Only issue Independent when the body is unnecessary proof.
+    fn retain(
+        self: Arc<Self>,
+        call: &Exchange,
+        uri: Name,
+        account: Name,
+        acknowledgement: Option<&Reply>,
+    ) -> Result<Control>;
 }
 
 pub struct Http<P> {
@@ -25,12 +33,35 @@ pub trait Pool: Send + Sync {
 /// enforce the actual destination and deadline again on redirects and retries.
 pub trait HttpService: Send + Sync {
     fn account(&self) -> &Name;
+    fn input(&self, _path: &PreparedForm, _name: &str) -> Input {
+        Input::Optional
+    }
+    fn confines(
+        &self,
+        _path: &PreparedForm,
+        _scope: &Scope,
+        _name: &str,
+        _value: &Value,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// Explicit GET profile using one comma-separated ordinary variable.
+    fn member_variable(&self) -> Option<Name> {
+        None
+    }
     fn exchange<'a>(
         &'a self,
         call: &'a Exchange,
-        request: &'a Request,
-        body: Option<Vec<u8>>,
+        payload: HttpPayload,
     ) -> BoxFuture<'a, Outcome<HttpReply>>;
+}
+
+/// The only request representation. Expand a derived selector as one
+/// ordinary variable using the agreed URI template rules.
+pub enum HttpPayload {
+    Empty,
+    Body(Vec<u8>),
+    Members { variable: Name, value: Name },
 }
 
 pub struct HttpReply {
@@ -42,6 +73,7 @@ pub struct HttpReply {
 
 struct HttpMethod {
     service: Arc<dyn HttpService>,
+    selector: Option<Name>,
     actions: Option<Arc<dyn ActionProfile>>,
 }
 
@@ -106,6 +138,27 @@ impl<P: Pool + 'static> ClientBinding for Http<P> {
         let Some(service) = self.pool.qualify(&family, &method)? else {
             return Ok(None);
         };
+        let selector = if family.start.key().op == Operation::ReadMultipleProperties {
+            match (&*method, service.member_variable()) {
+                ("POST", None)
+                    if family.start.form().variables().is_empty()
+                        && family.start.has_codecs(true, true) =>
+                {
+                    None
+                }
+                ("GET", Some(name)) if family.start.form().variables().contains(&name) => {
+                    let (scope, schema) =
+                        family.start.description().variable(&Scope::Thing, &name)?;
+                    if family.fixed.get(&scope, &name).is_some() || !schema.plain_string() {
+                        return Ok(None);
+                    }
+                    Some(name)
+                }
+                _ => return Ok(None),
+            }
+        } else {
+            None
+        };
         let actions = if may_continue(family.start) {
             let Some(profile) = &self.actions else {
                 return Ok(None);
@@ -119,11 +172,31 @@ impl<P: Pool + 'static> ClientBinding for Http<P> {
         } else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(HttpMethod { service, actions })))
+        Ok(Some(Arc::new(HttpMethod {
+            service,
+            actions,
+            selector,
+        })))
     }
 }
 
 impl ClientMethod for HttpMethod {
+    fn input(&self, path: &PreparedForm, name: &str) -> Input {
+        if self.selector.as_deref() == Some(name) {
+            Input::Derived
+        } else {
+            self.service.input(path, name)
+        }
+    }
+    fn confines(
+        &self,
+        path: &PreparedForm,
+        scope: &Scope,
+        name: &str,
+        value: &Value,
+    ) -> Result<bool> {
+        self.service.confines(path, scope, name, value)
+    }
     fn start<'a>(
         &'a self,
         call: Exchange,
@@ -131,34 +204,70 @@ impl ClientMethod for HttpMethod {
     ) -> BoxFuture<'a, Outcome<Started>> {
         Box::pin(async move {
             let repr = call.path().request();
-            let bytes = match request {
-                Request::Write(_, v) | Request::Invoke { input: Some(v), .. } => {
-                    Some(repr.encode(v))
-                }
-                Request::WriteProperties { values, .. } => {
-                    Some(repr.encode(&Value::Object(values.clone())))
-                }
-                _ => None,
-            }
-            .transpose()
-            .map_err(Error::before)?;
+            let encode = |value: &Value| {
+                repr.encode(value)
+                    .map(HttpPayload::Body)
+                    .map_err(Error::before)
+            };
+            let payload = match request {
+                Request::Write(_, v) | Request::Invoke { input: Some(v), .. } => encode(v)?,
+                Request::WriteProperties { values, .. } => encode(&Value::Object(values.clone()))?,
+                Request::ReadProperties(Members::Selected(names)) => match &self.selector {
+                    Some(variable) => {
+                        if names.is_empty() || names.iter().any(|n| n.is_empty() || n.contains(','))
+                        {
+                            return Err(Error::before(Failure::InvalidData));
+                        }
+                        let value = names
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .collect::<Vec<&str>>()
+                            .join(",");
+                        HttpPayload::Members {
+                            variable: variable.clone(),
+                            value: value.into(),
+                        }
+                    }
+                    None => encode(&Value::Array(
+                        names.iter().cloned().map(Value::Text).collect(),
+                    ))?,
+                },
+                _ => HttpPayload::Empty,
+            };
             call.admit().map_err(Error::before)?;
-            let reply = self.service.exchange(&call, request, bytes).await?;
-            let value = call.path().decode_reply(
+            let reply = self.service.exchange(&call, payload).await?;
+            let id = call
+                .path()
+                .response(reply.alternative)
+                .map_err(Error::accepted)?;
+            let decoded = call.path().decode_reply(
                 reply.alternative,
                 reply.body.as_ref().map(|v| v.as_deref()).map_err(|e| *e),
-            )?;
-            if reply.accepted {
-                let (Some(profile), Some(uri)) = (&self.actions, reply.status_resource) else {
-                    return Err(value.response.failed(Failure::InvalidData));
-                };
-                Ok(Started::Accepted {
-                    acknowledgement: value,
-                    control: Some(profile.clone().retain(uri, self.service.account().clone())),
-                })
-            } else {
-                Ok(Started::Finished(value))
+            );
+            if !reply.accepted {
+                return Ok(Started::Finished(decoded?));
             }
+            if matches!(id.branch(), Branch::Additional { success: false, .. }) {
+                return Err(id.failed(Failure::InvalidData));
+            }
+            let (Some(profile), Some(uri)) = (&self.actions, reply.status_resource) else {
+                return Err(decoded
+                    .err()
+                    .unwrap_or_else(|| id.failed(Failure::InvalidData)));
+            };
+            let control = profile
+                .clone()
+                .retain(
+                    &call,
+                    uri,
+                    self.service.account().clone(),
+                    decoded.as_ref().ok(),
+                )
+                .map_err(|cause| id.failed(cause))?;
+            Ok(Started::Accepted {
+                acknowledgement: decoded,
+                control: Some(control),
+            })
         })
     }
 }
@@ -208,13 +317,22 @@ struct LocalRoute<R> {
 }
 
 impl<R: HttpServer + 'static> ServerBinding for HttpPublisher<R> {
-    fn qualify(self: Arc<Self>, path: &PreparedForm) -> Result<Option<Arc<dyn ServerMethod>>> {
-        if may_continue(path) || !path.form().variables().is_empty() {
+    fn qualify(
+        self: Arc<Self>,
+        path: &PreparedForm,
+        offer: &Offer,
+    ) -> Result<Option<Arc<dyn ServerMethod>>> {
+        if offer.answers.continues() || !path.form().variables().is_empty() {
             return Ok(None);
         }
         let Some(method) = method(path)? else {
             return Ok(None);
         };
+        if path.key().op == Operation::ReadMultipleProperties
+            && (method.as_ref() != "POST" || !path.has_codecs(true, true))
+        {
+            return Ok(None);
+        }
         let Some(uri) = self.router.sdk.qualify(path, &method)? else {
             return Ok(None);
         };

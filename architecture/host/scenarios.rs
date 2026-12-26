@@ -31,157 +31,7 @@ fn options() -> Options {
         deadline: Instant::now() + Duration::from_secs(60),
     }
 }
-fn text(v: &str) -> Value {
-    Value::Text(v.into())
-}
-fn string() -> Schema {
-    Schema {
-        terms: Map::from([("type".into(), text("string"))]),
-        alternatives: vec![],
-        properties: Map::new(),
-        items: vec![],
-        read_only: false,
-        write_only: false,
-    }
-}
-fn expected() -> ExpectedResponse {
-    ExpectedResponse {
-        media_type: "application/json".into(),
-        schema: None,
-        success: false,
-        terms: Map::new(),
-    }
-}
-fn property() -> Scope {
-    Scope::Property("x".into())
-}
-fn action() -> Scope {
-    Scope::Action("x".into())
-}
-fn event() -> Scope {
-    Scope::Event("x".into())
-}
-
-fn projected(
-    edition: Edition,
-    rows: &[(Scope, &[Operation], &str)],
-    prototype: Option<&ThingDescription>,
-) -> Result<ThingDescription> {
-    let mut s = Structure {
-        edition,
-        contexts: Map::new(),
-        profiles: vec![],
-        links: vec![],
-        schemas: Map::new(),
-        security_definitions: Map::from([
-            (
-                "both".into(),
-                SecurityScheme::AllOf(vec!["user".into(), "key".into()]),
-            ),
-            (
-                "user".into(),
-                SecurityScheme::Scheme {
-                    scheme: "basic".into(),
-                    parameters: Map::new(),
-                },
-            ),
-            (
-                "key".into(),
-                SecurityScheme::Scheme {
-                    scheme: "apikey".into(),
-                    parameters: Map::new(),
-                },
-            ),
-        ]),
-        security: vec!["both".into()],
-        variables: Map::from([("id".into(), string())]),
-        properties: Map::new(),
-        actions: Map::new(),
-        events: Map::new(),
-        forms: vec![],
-        operations: BTreeMap::new(),
-    };
-    let mut addresses = vec![];
-    for (scope, ops, href) in rows {
-        let affordance = |kind| InteractionAffordance {
-            kind,
-            variables: Map::new(),
-            terms: Map::new(),
-        };
-        match scope {
-            Scope::Property(n) => {
-                let mut a = affordance(AffordanceKind::Property {
-                    schema: Arc::new(string()),
-                    observable: true,
-                });
-                a.variables.insert("id".into(), string());
-                s.properties.insert(n.clone(), a);
-            }
-            Scope::Action(n) => {
-                s.actions.insert(
-                    n.clone(),
-                    affordance(AffordanceKind::Action {
-                        input: None,
-                        output: None,
-                        safe: false,
-                        idempotent: false,
-                        synchronous: None,
-                    }),
-                );
-            }
-            Scope::Event(n) => {
-                s.events.insert(
-                    n.clone(),
-                    affordance(AffordanceKind::Event {
-                        subscription: None,
-                        data: None,
-                        data_response: Some(Arc::new(string())),
-                        cancellation: None,
-                    }),
-                );
-            }
-            Scope::Thing => (),
-        }
-        s.forms.push(FormTerms {
-            scope: scope.clone(),
-            operations: ops.to_vec(),
-            media_type: "application/json".into(),
-            coding: None,
-            subprotocol: None,
-            declared_security: (*scope == Scope::Thing).then(|| vec!["key".into()]),
-            scopes: vec![],
-            response: expected(),
-            additional: vec![expected()],
-        });
-        addresses.push(OccurrenceTerms {
-            href: (*href).into(),
-            scheme: "test".into(),
-            declared: Map::from([("href".into(), text(href))]),
-            expanded: Map::new(),
-            ordinary_variables: if href.contains("{id}") {
-                vec!["id".into()]
-            } else {
-                vec![]
-            },
-        });
-    }
-    s.index()?;
-    assemble(
-        s,
-        Metadata {
-            id: None,
-            title: "fixture".into(),
-            base: None,
-            retrieved_from: None,
-        },
-        addresses,
-        Map::new(),
-        prototype,
-    )
-}
-fn td(rows: &[(Scope, &[Operation], &str)]) -> ThingDescription {
-    projected(Edition::Td11, rows, None).unwrap()
-}
+use super::fixtures::*;
 
 #[test]
 fn defaults_root_and_shadowed_operands() {
@@ -428,6 +278,7 @@ impl Source for Receiver {
                 peer: peer(),
                 occurrence: Occurrence {
                     member: "x".into(),
+                    resource: Map::new(),
                     data: self.observation.then(|| text("value")),
                 },
                 respond: Some(Box::new(Responder)),
@@ -580,7 +431,14 @@ fn invalid_and_foreign_response_coordinates_are_rejected() {
     let a = c.prepare(&td(&[(action(), &[], "a")])).unwrap();
     let b = c.prepare(&td(&[(action(), &[], "b")])).unwrap();
     let path = |p: &preparation::PreparedConsumer| {
-        p.selected.methods.values().next().unwrap().primary.clone()
+        p.selected
+            .methods
+            .values()
+            .next()
+            .unwrap()
+            .primary
+            .path
+            .clone()
     };
     let reply = Reply {
         response: path(&a).response(None).unwrap(),
@@ -609,14 +467,17 @@ impl ServerBinding for Publisher {
     fn reusable(&self) -> bool {
         true
     }
-    fn qualify(self: Arc<Self>, path: &PreparedForm) -> Result<Option<Arc<dyn ServerMethod>>> {
-        if path.form().href() == "unsupported" {
+    fn qualify(
+        self: Arc<Self>,
+        path: &PreparedForm,
+        offer: &Offer,
+    ) -> Result<Option<Arc<dyn ServerMethod>>> {
+        if path.form().href() == "unsupported"
+            || (offer.answers.continues() && path.key().op != InvokeAction)
+        {
             return Ok(None);
         }
-        Ok(Some(Arc::new(Route(
-            self.0.clone(),
-            path.key().op == InvokeAction,
-        ))))
+        Ok(Some(Arc::new(Route(self.0.clone()))))
     }
 }
 impl Resolver for Listener {
@@ -624,10 +485,10 @@ impl Resolver for Listener {
         true
     }
 }
-struct Route(Arc<Listener>, bool);
+struct Route(Arc<Listener>);
 impl ServerMethod for Route {
-    fn continues(&self) -> bool {
-        self.1
+    fn answers(&self) -> Answers {
+        Answers::Either
     }
     fn resolver(&self) -> Option<Arc<dyn Resolver>> {
         Some(self.0.clone())
@@ -659,8 +520,15 @@ impl Drop for Reservation {
 
 struct BehaviorProbe;
 impl Behavior for BehaviorProbe {
-    fn supports(&self, _: &PreparedForm) -> bool {
-        true
+    fn answers(&self, path: &PreparedForm) -> Option<Answers> {
+        Some(match path.key().op {
+            InvokeAction => Answers::Either,
+            op if op.subscription() => Answers::Continue,
+            _ => Answers::Finish,
+        })
+    }
+    fn source(&self, _: &Scope) -> Option<Vec<Name>> {
+        Some(vec![])
     }
     fn handle<'a>(
         &'a self,
@@ -689,6 +557,7 @@ impl Job for Listener {
         &'a self,
         _: &'a Peer,
         path: &'a PreparedForm,
+        _: Options,
     ) -> BoxFuture<'a, Result<QueryResult>> {
         self.handler_calls.fetch_add(1, SeqCst);
         Box::pin(async move {
@@ -701,7 +570,12 @@ impl Job for Listener {
             })
         })
     }
-    fn cancel<'a>(&'a self, caller: &'a Peer, _: &'a PreparedForm) -> BoxFuture<'a, Result<Reply>> {
+    fn cancel<'a>(
+        &'a self,
+        caller: &'a Peer,
+        _: &'a PreparedForm,
+        _: Options,
+    ) -> BoxFuture<'a, Result<Reply>> {
         self.handler_calls.fetch_add(1, SeqCst);
         assert!(matches!(caller,Peer::Authenticated{subject,..} if subject.as_ref()=="tenant"));
         Box::pin(async { Err(Failure::Denied) })
@@ -717,11 +591,14 @@ fn producer_requires_every_form_and_rolls_back_partial_mounts() {
     let p = svc.producer().unwrap();
     let both = |other: &str| td(&[(action(), &[], "first"), (action(), &[], other)]);
     assert!(matches!(
-        p.prepare(&both("unsupported")),
+        p.prepare(&both("unsupported"), Arc::new(BehaviorProbe)),
         Err(Failure::Unsupported)
     ));
     assert!(matches!(
-        p.prepare(&td(&[(event(), &[SubscribeEvent], "terminal")])),
+        p.prepare(
+            &td(&[(event(), &[SubscribeEvent], "terminal")]),
+            Arc::new(BehaviorProbe)
+        ),
         Err(Failure::Unsupported)
     ));
     assert!(matches!(
@@ -789,8 +666,10 @@ fn withdrawal_during_handler_withholds_reply_without_retargeting() {
         .server(Publisher(listener.clone()))
         .build();
     let p = svc.producer().unwrap();
-    let prepared = p.prepare(&td(&[(action(), &[], "invoke")])).unwrap();
-    let mount = || ready(p.expose_prepared(&prepared, Arc::new(BehaviorProbe))).unwrap();
+    let prepared = p
+        .prepare(&td(&[(action(), &[], "invoke")]), Arc::new(BehaviorProbe))
+        .unwrap();
+    let mount = || ready(p.expose_prepared(&prepared)).unwrap();
     let a = mount();
     let original = listener.captured.lock().unwrap()[0].clone();
     let mut dispatch = std::pin::pin!(original.dispatch(
@@ -1046,4 +925,139 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         }
         assert!(pending.respond(&[]).is_err());
     }
+}
+
+#[test]
+fn selection_exhaustion_is_distinct_and_reports_one_obligation() {
+    let diagnostics = Arc::new(Mutex::new(vec![]));
+    let record = diagnostics.clone();
+    let svc = Builder::new(vec![])
+        .selection_limit(3)
+        .on_refusal(move |r| record.lock().unwrap().push(r))
+        .client(Client(false, |_: &Family<'_>| Ok(false)))
+        .server(Publisher(Arc::default()))
+        .build();
+    let thing = td(&[
+        (action(), &[], "start"),
+        (action(), &[QueryAction], "q"),
+        (action(), &[CancelAction], "c"),
+    ]);
+    assert!(matches!(
+        svc.consumer().unwrap().prepare(&thing),
+        Err(Failure::Capacity)
+    ));
+    assert!(matches!(
+        svc.producer()
+            .unwrap()
+            .prepare(&thing, Arc::new(BehaviorProbe)),
+        Err(Failure::Capacity)
+    ));
+    let failures = diagnostics.lock().unwrap();
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(|r| r.cause == Failure::Capacity));
+    assert_eq!(failures[0].operation, InvokeAction);
+    assert_eq!(failures[1].form, 1);
+}
+
+#[test]
+fn reachable_body_credentials_are_declined_before_ordinary_validation() {
+    let mut td = td(&[(action(), &[], "protected"), (action(), &[], "header")]);
+    let info = Arc::get_mut(&mut td.0).unwrap();
+    let s = Arc::get_mut(&mut info.structure).unwrap();
+    let SecurityScheme::Scheme { parameters, .. } = s.security_definitions.get_mut("key").unwrap()
+    else {
+        panic!()
+    };
+    parameters.insert("in".into(), text("body"));
+    parameters.insert("name".into(), text("/key"));
+    s.forms[1].declared_security = Some(vec!["user".into()]);
+    let svc = Builder::new(vec![])
+        .client(Client(true, |f: &Family<'_>| {
+            assert_eq!(f.start.form().href(), "header");
+            Ok(true)
+        }))
+        .server(Publisher(Arc::default()))
+        .build();
+    let thing = svc.consumer().unwrap().consume(td.clone()).unwrap();
+    assert_eq!(
+        thing
+            .selected(&Key::named(InvokeAction, "x".into()))
+            .unwrap()
+            .form()
+            .href(),
+        "header"
+    );
+    assert!(matches!(
+        svc.producer()
+            .unwrap()
+            .prepare(&td, Arc::new(BehaviorProbe)),
+        Err(Failure::Unsupported)
+    ));
+}
+
+#[test]
+fn primary_queries_need_status_and_only_completed_jobs_have_final_output() {
+    let api = consumer_service();
+    let t = api
+        .consumer()
+        .unwrap()
+        .consume(td(&[
+            (action(), &[], "invoke"),
+            (action(), &[QueryAction], "q"),
+        ]))
+        .unwrap();
+    let path = &t
+        .selected(&Key::named(QueryAction, "x".into()))
+        .unwrap()
+        .path;
+    let reply = Reply {
+        response: path.response(None).unwrap(),
+        value: None,
+    };
+    assert!(
+        path.validate_reply(data::Payload::Query(None), &reply)
+            .is_err()
+    );
+    let mut status = Status {
+        state: ActionState::Running,
+        output: Some(text("early")),
+    };
+    assert!(
+        path.validate_reply(data::Payload::Query(Some(&status)), &reply)
+            .is_err()
+    );
+    status.output = None;
+    assert!(
+        path.validate_reply(data::Payload::Query(Some(&status)), &reply)
+            .is_ok()
+    );
+    let negative = Reply {
+        response: path.response(Some(0)).unwrap(),
+        value: None,
+    };
+    assert!(
+        path.validate_reply(data::Payload::Query(Some(&status)), &negative)
+            .is_err()
+    );
+    assert!(
+        path.validate_reply(data::Payload::Query(None), &negative)
+            .is_ok()
+    );
+}
+
+#[test]
+fn directional_projection_preserves_received_extensions_and_rejects_extra_input() {
+    let td = reading("test://api", "C", true);
+    let AffordanceKind::Property { schema, .. } = &td.properties()["x"].kind else {
+        panic!()
+    };
+    let value = Value::Object(Map::from([
+        ("reading".into(), text("21")),
+        ("private".into(), text("secret")),
+    ]));
+    assert!(schema.check(data::Direction::FromThing, &value).is_ok());
+    assert_eq!(
+        schema.check(data::Direction::ToThing, &value),
+        Err(Failure::InvalidData)
+    );
 }

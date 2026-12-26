@@ -4,25 +4,90 @@ use super::binding::PreparedForm;
 use super::description::{AffordanceKind, Schema, Structure};
 use super::*;
 
+#[derive(Clone, Copy)]
 pub enum Direction {
     ToThing,
     FromThing,
 }
 
 impl Schema {
-    pub fn check(&self, _direction: Direction, value: &Value) -> Result<()> {
-        // Executable subset for the scenarios. Never approximate a richer schema.
-        if self.terms.len() == 1
+    fn excluded(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::ToThing => self.read_only,
+            Direction::FromThing => self.write_only,
+        }
+    }
+    pub fn plain_string(&self) -> bool {
+        self.terms.len() == 1
             && matches!(self.terms.get("type"),Some(Value::Text(t)) if &**t=="string")
             && self.alternatives.is_empty()
             && self.items.is_empty()
             && self.properties.is_empty()
+    }
+    pub fn string_with_unit(&self) -> bool {
+        (self.plain_string()
+            || (self.terms.len() == 2
+                && matches!(self.terms.get("unit"), Some(Value::Text(_)))
+                && matches!(self.terms.get("type"),Some(Value::Text(t)) if &**t=="string")))
+            && self.alternatives.is_empty()
+            && self.items.is_empty()
+            && self.properties.is_empty()
+    }
+
+    /// Executable object subset. Projection keeps the child schemas in
+    /// properties and the required list in terms.
+    pub fn required_fields(&self) -> Option<&[Value]> {
+        if self.terms.len() == 2
+            && self.alternatives.is_empty()
+            && self.items.is_empty()
+            && matches!(self.terms.get("type"),Some(Value::Text(t)) if &**t=="object")
+            && let Some(Value::Array(names)) = self.terms.get("required")
         {
+            Some(names)
+        } else {
+            None
+        }
+    }
+
+    pub fn check(&self, direction: Direction, value: &Value) -> Result<()> {
+        // Executable subset for the scenarios. Never approximate a richer schema.
+        if self.string_with_unit() {
             return if matches!(value, Value::Text(_)) {
                 Ok(())
             } else {
                 Err(Failure::InvalidData)
             };
+        }
+        if let Some(names) = self.required_fields() {
+            let Value::Object(fields) = value else {
+                return Err(Failure::InvalidData);
+            };
+            for name in names {
+                let Value::Text(name) = name else {
+                    return Err(Failure::InvalidDescription);
+                };
+                let schema = self
+                    .properties
+                    .get(name)
+                    .ok_or(Failure::InvalidDescription)?;
+                if !schema.excluded(direction) && !fields.contains_key(name) {
+                    return Err(Failure::InvalidData);
+                }
+            }
+            for (name, field) in fields {
+                if let Some(schema) = self.properties.get(name) {
+                    if schema.excluded(direction) {
+                        if matches!(direction, Direction::ToThing) {
+                            return Err(Failure::InvalidData);
+                        }
+                    } else {
+                        schema.check(direction, field)?;
+                    }
+                } else if matches!(direction, Direction::ToThing) {
+                    return Err(Failure::InvalidData);
+                }
+            }
+            return Ok(());
         }
         todo!(
             "evaluate TD data constraints and directional member rules, allowing additional returned fields"
@@ -46,7 +111,22 @@ impl Structure {
         }
     }
 
-    pub fn check_occurrence(&self, event: bool, occurrence: &Occurrence) -> Result<()> {
+    pub(super) fn check_occurrence(&self, event: bool, occurrence: &Occurrence) -> Result<()> {
+        let member = if event {
+            &self.events
+        } else {
+            &self.properties
+        }
+        .get(&occurrence.member)
+        .ok_or(Failure::InvalidData)?;
+        for (name, value) in &occurrence.resource {
+            member
+                .variables
+                .get(name)
+                .or_else(|| self.variables.get(name))
+                .ok_or(Failure::InvalidData)?
+                .check(Direction::ToThing, value)?;
+        }
         let schema = if event {
             match self.events.get(&occurrence.member).map(|i| &i.kind) {
                 Some(AffordanceKind::Event { data, .. }) => data.as_deref(),
@@ -199,12 +279,13 @@ impl PreparedForm {
         Ok(Reply { response, value })
     }
 
+    pub(super) fn owns(&self, id: &ResponseId) -> bool {
+        self.td.same(&id.td) && self.key == id.key && id.slot == self.slot
+    }
+
     pub(super) fn validate_reply(&self, payload: Payload<'_>, reply: &Reply) -> Result<()> {
         let td = self.td.structure();
-        if !self.td.same(&reply.response.td)
-            || self.key != reply.response.key
-            || reply.response.slot != self.slot
-        {
+        if !self.owns(&reply.response) {
             return Err(Failure::InvalidData);
         }
         let value = reply.value.as_ref();
@@ -233,10 +314,17 @@ impl PreparedForm {
         }
         // A status document and the contained final Action output have
         // different constraints. The adapter validates the profile envelope.
-        if let Payload::Query(Some(status)) = payload
-            && matches!(status.state, ActionState::Completed)
-        {
-            self.check_action_output(td, status.output.as_ref())?;
+        if let Payload::Query(status) = payload {
+            match (reply.response.branch(), status) {
+                (Branch::Primary, None) | (Branch::Additional { success: false, .. }, Some(_)) => {
+                    return Err(Failure::InvalidData);
+                }
+                (_, Some(s)) if s.state == ActionState::Completed => {
+                    self.check_action_output(td, s.output.as_ref())?
+                }
+                (_, Some(s)) if s.output.is_some() => return Err(Failure::InvalidData),
+                _ => (),
+            }
         }
         Ok(())
     }

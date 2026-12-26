@@ -5,7 +5,7 @@ use super::producer::{Ingress, Publication};
 
 use super::*;
 
-pub use crate::Role;
+pub use crate::{Answers, Role};
 
 /// Capability descriptions stay fixed in a built role. The codec may have
 /// runtime failures, but must not silently change the supported media types.
@@ -114,7 +114,33 @@ pub trait ClientBinding: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    Required,
+    Optional,
+    /// Supplied by this mapping (e.g. a subscription token). Reject caller overrides.
+    Derived,
+}
+
 pub trait ClientMethod: Send + Sync {
+    /// Commit to each ordinary input on each selected path. Optional means
+    /// omission has defined semantics. Security parameters never appear here.
+    fn input(&self, _path: &PreparedForm, _name: &str) -> Input {
+        Input::Optional
+    }
+
+    /// A positive answer covers expansion, actual destinations and any
+    /// continuation. A spelling in the URI alone cannot justify it.
+    fn confines(
+        &self,
+        _path: &PreparedForm,
+        _scope: &Scope,
+        _name: &str,
+        _value: &Value,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Admit the local step at handoff. Protect the actual destination and
     /// any redirects, apply credentials privately, validate native envelopes
     /// and retain dispatch and response evidence through failure.
@@ -125,13 +151,20 @@ pub trait ClientMethod: Send + Sync {
     }
 }
 
+/// The binding authenticates and scopes both kinds. Only Independent
+/// survives a missing, malformed or schema-invalid acknowledgement.
+pub enum Control {
+    Independent(Box<dyn ActionControl>),
+    WithAcknowledgement(Box<dyn ActionControl>),
+}
+
 pub enum Started {
     Finished(Reply),
     Accepted {
-        acknowledgement: Reply,
+        acknowledgement: Outcome<Reply>,
         /// Required for declared controls. Missing required wire correlation
         /// is an error with the original response evidence.
-        control: Option<Box<dyn ActionControl>>,
+        control: Option<Control>,
     },
     Subscribed {
         acknowledgement: Option<Reply>,
@@ -180,9 +213,15 @@ pub trait Source: Send {
 }
 
 pub trait ServerBinding: Send + Sync {
-    /// Commit to all advertised security alternatives and the full address
-    /// domain of this Form. No reservation until mount.
-    fn qualify(self: Arc<Self>, path: &PreparedForm) -> Result<Option<Arc<dyn ServerMethod>>>;
+    /// Commit to every offered answer, all declared branches, all advertised
+    /// protection choices and the full address domain. For subscriptions map
+    /// each source to the right memberships, including root and named aliases.
+    /// Decline before reservation if any of these obligations is unsupported.
+    fn qualify(
+        self: Arc<Self>,
+        path: &PreparedForm,
+        offer: &producer::Offer,
+    ) -> Result<Option<Arc<dyn ServerMethod>>>;
     /// Same stability pledge as ClientBinding, including resolver relationships.
     fn reusable(&self) -> bool {
         false
@@ -191,15 +230,17 @@ pub trait ServerBinding: Send + Sync {
 
 /// Only cooperating publishers need a common resolver. Both routes must
 /// use this same service to retain and recover the original job or interest.
+/// True commits this control to EVERY token issued on this start, jointly
+/// with every other connected control. No per-control choice of token class.
+/// Answers and resolver identity must be stable for this selection.
 pub trait Resolver: Send + Sync {
     fn connects(&self, start: &PreparedForm, control: &PreparedForm) -> bool;
 }
 
 pub trait ServerMethod: Send + Sync {
-    /// True for routes which can create continuing work, even if no control
-    /// is advertised. Terminal-only invocations have no live job to control.
-    fn continues(&self) -> bool {
-        false
+    /// The actual route, independently of the application's declaration.
+    fn answers(&self) -> Answers {
+        Answers::Finish
     }
     fn resolver(&self) -> Option<Arc<dyn Resolver>> {
         None

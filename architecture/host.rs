@@ -168,5 +168,8 @@ pub struct Status {
 #[derive(Clone)]
 pub struct Occurrence {
     pub member: Name,
+    /// Canonical ordinary operands identifying the source within this member.
+    /// Empty for a single state. Filters and audience are separate.
+    pub resource: Map<Value>,
     pub data: Option<Value>,
 }

@@ -85,6 +85,29 @@ impl Operation {
     }
 }
 
+/// Successful answers that the installed behavior can produce. All mappings
+/// also commit to declared alternative branches, including negative replies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answers {
+    Finish,
+    Continue,
+    Either,
+}
+
+impl Answers {
+    pub fn possible(self, op: Operation) -> bool {
+        if op.subscription() {
+            self == Self::Continue
+        } else {
+            op == Operation::InvokeAction || self == Self::Finish
+        }
+    }
+
+    pub fn continues(self) -> bool {
+        self != Self::Finish
+    }
+}
+
 /// One declared operation on one Form, after interpreting TD defaults.
 /// A provisioning tool can emit these directly from an admitted description.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,7 +117,7 @@ pub struct FormOp<'a> {
     pub form: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
     Consumer,
     Producer,

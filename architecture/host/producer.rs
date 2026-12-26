@@ -1,5 +1,5 @@
 use super::binding::*;
-use super::preparation::{PreparedProducer, Route};
+use super::preparation::PreparedProducer;
 use super::runtime::{Access, Preparation};
 use super::*;
 
@@ -10,8 +10,16 @@ pub struct Producer {
 }
 
 pub trait Behavior: Send + Sync {
-    /// Commit to the operation, including declared inputs and responses.
-    fn supports(&self, path: &PreparedForm) -> bool;
+    /// Declare all possible successful outcomes and commit to the complete
+    /// inputs and response branches. Stable while prepared or installed.
+    fn answers(&self, path: &PreparedForm) -> Option<Answers>;
+
+    /// Required once per observable member, even for Thing-wide subscriptions.
+    /// List canonical ordinary declarations (member scope shadows Thing).
+    /// Some(empty) explicitly declares a single source. None declines.
+    fn source(&self, _member: &Scope) -> Option<Vec<Name>> {
+        None
+    }
     fn handle<'a>(
         &'a self,
         caller: &'a Peer,
@@ -19,6 +27,67 @@ pub trait Behavior: Send + Sync {
         request: &'a Request,
         options: Options,
     ) -> BoxFuture<'a, Result<Handled>>;
+}
+
+/// The application side of one proposed route. Each source names a member
+/// and the exact declarations that distinguish its published occurrences.
+pub struct Offer {
+    pub answers: Answers,
+    pub sources: Map<Vec<Name>>,
+}
+
+impl Offer {
+    pub(super) fn for_path(
+        path: &PreparedForm,
+        behavior: &dyn Behavior,
+        sources: &mut BTreeMap<Scope, Vec<Name>>,
+    ) -> Result<Self> {
+        let answers = behavior.answers(path).ok_or(Failure::Unsupported)?;
+        let op = path.key().op;
+        if !answers.possible(op) || !path.accepts_continuation(answers.continues()) {
+            return Err(Failure::Unsupported);
+        }
+        let mut offer = Self {
+            answers,
+            sources: Map::new(),
+        };
+        if op.subscription() {
+            let event = matches!(
+                op,
+                Operation::SubscribeEvent | Operation::SubscribeAllEvents
+            );
+            let td = path.description();
+            let members = if event { td.events() } else { td.properties() };
+            for (member, item) in members {
+                if !path.declaration().delivers(member, event)
+                    || matches!(&item.kind,description::AffordanceKind::Property{schema,..} if schema.write_only)
+                {
+                    continue;
+                }
+                let scope = if event {
+                    Scope::Event(member.clone())
+                } else {
+                    Scope::Property(member.clone())
+                };
+                let names = match sources.entry(scope.clone()) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let names = behavior.source(&scope).ok_or(Failure::Unsupported)?;
+                        let mut unique = std::collections::BTreeSet::new();
+                        for name in &names {
+                            td.variable(&scope, name)?;
+                            if !unique.insert(name) {
+                                return Err(Failure::Conflict);
+                            }
+                        }
+                        e.insert(names)
+                    }
+                };
+                offer.sources.insert(member.clone(), names.clone());
+            }
+        }
+        Ok(offer)
+    }
 }
 
 pub enum Handled {
@@ -38,11 +107,13 @@ pub trait Job: Send + Sync {
         &'a self,
         caller: &'a Peer,
         path: &'a PreparedForm,
+        options: Options,
     ) -> BoxFuture<'a, Result<QueryResult>>;
     fn cancel<'a>(
         &'a self,
         caller: &'a Peer,
         path: &'a PreparedForm,
+        options: Options,
     ) -> BoxFuture<'a, Result<Reply>>;
 }
 
@@ -51,6 +122,7 @@ pub trait Interest: Send + Sync {
         &'a self,
         caller: &'a Peer,
         path: &'a PreparedForm,
+        options: Options,
         input: Option<Value>,
     ) -> BoxFuture<'a, Result<Reply>>;
 }
@@ -98,7 +170,7 @@ pub enum DispatchError {
 pub struct Ingress {
     owner: Arc<Access>,
     path: Arc<PreparedForm>,
-    continues: bool,
+    answers: Answers,
     behavior: Arc<dyn Behavior>,
 }
 
@@ -144,13 +216,19 @@ impl Ingress {
                     .await
                     .map_err(Handler)?,
             ),
-            Incoming::Query(job) => Answer::Status(job.query(&peer, path).await.map_err(Handler)?),
-            Incoming::Cancel(job) => {
-                Answer::Control(job.cancel(&peer, path).await.map_err(Handler)?)
-            }
+            Incoming::Query(job) => Answer::Status(
+                job.query(&peer, path, call.options)
+                    .await
+                    .map_err(Handler)?,
+            ),
+            Incoming::Cancel(job) => Answer::Control(
+                job.cancel(&peer, path, call.options)
+                    .await
+                    .map_err(Handler)?,
+            ),
             Incoming::Stop(interest, input) => Answer::Control(
                 interest
-                    .stop(&peer, path, input.clone())
+                    .stop(&peer, path, call.options, input.clone())
                     .await
                     .map_err(Handler)?,
             ),
@@ -177,7 +255,7 @@ impl Ingress {
         let subscription = path.key.op.subscription();
         let valid = match &answer {
             Answer::Start(Handled::Accepted { job, .. }) => {
-                self.continues
+                self.answers.continues()
                     && !negative
                     && path.key.op == Operation::InvokeAction
                     && (job.is_some()
@@ -189,9 +267,9 @@ impl Ingress {
                             .any(|&op| td.operations.contains_key(&path.key.related(op))))
             }
             Answer::Start(Handled::Subscribed { .. }) => {
-                self.continues && !negative && subscription
+                self.answers.continues() && !negative && subscription
             }
-            Answer::Start(Handled::Finished(_)) => !subscription || negative,
+            Answer::Start(Handled::Finished(_)) => negative || self.answers != Answers::Continue,
             _ => true,
         };
         if !valid {
@@ -269,6 +347,7 @@ impl Publication {
 
 pub struct ExposedThing {
     owner: Arc<Access>,
+    sources: Arc<BTreeMap<Scope, Vec<Name>>>,
     mounts: Vec<(Arc<PreparedForm>, Box<dyn Mount>)>,
 }
 
@@ -278,51 +357,49 @@ impl Producer {
         td: ThingDescription,
         behavior: Arc<dyn Behavior>,
     ) -> Result<ExposedThing> {
-        let selected = self.prepare(&td)?;
-        self.install(selected.target, selected.routes, behavior)
-            .await
+        let selected = self.prepare(&td, behavior)?;
+        self.install(&selected).await
     }
-    pub async fn expose_prepared(
-        &self,
-        prepared: &PreparedProducer,
-        behavior: Arc<dyn Behavior>,
-    ) -> Result<ExposedThing> {
+    pub async fn expose_prepared(&self, prepared: &PreparedProducer) -> Result<ExposedThing> {
         self.preparation.accepts(&prepared.scope)?;
-        let routes = if self.reusable {
-            prepared.routes.clone()
+        if self.reusable {
+            self.install(prepared).await
         } else {
-            self.select(&prepared.target.td)?
-        };
-        self.install(prepared.target.clone(), routes, behavior)
-            .await
+            self.expose(prepared.target.td.clone(), prepared.behavior.clone())
+                .await
+        }
     }
 
-    async fn install(
-        &self,
-        target: Arc<Fixed>,
-        routes: Arc<[Route]>,
-        behavior: Arc<dyn Behavior>,
-    ) -> Result<ExposedThing> {
+    async fn install(&self, prepared: &PreparedProducer) -> Result<ExposedThing> {
         let scope = &self.preparation.scope;
-        let owner = scope.stage(target)?;
-        if routes.iter().any(|r| !behavior.supports(&r.path)) {
-            return Err(Failure::Unsupported);
-        }
-        let mut mounts = Vec::with_capacity(routes.len());
-        for route in routes.iter() {
+        let owner = scope.stage(prepared.target.clone())?;
+        let mut mounts = Vec::with_capacity(prepared.routes.len());
+        for route in &prepared.routes {
             scope.check()?;
             let ingress = Ingress {
-                continues: route.server.continues(),
+                answers: route.answers,
                 owner: owner.clone(),
                 path: route.path.clone(),
-                behavior: behavior.clone(),
+                behavior: prepared.behavior.clone(),
             };
-            mounts.push((route.path.clone(), route.server.mount(ingress).await?));
+            let mount = route.server.mount(ingress).await.inspect_err(|&cause| {
+                self.preparation.refused(
+                    Role::Producer,
+                    route.path.declaration(),
+                    runtime::Obligation::Reservation,
+                    cause,
+                );
+            })?;
+            mounts.push((route.path.clone(), mount));
         }
         // Before activation, dispatch refuses every route. Early return drops
         // the provisional mounts without touching any previously exposed Thing.
         owner.activate()?;
-        Ok(ExposedThing { owner, mounts })
+        Ok(ExposedThing {
+            owner,
+            mounts,
+            sources: prepared.sources.clone(),
+        })
     }
 }
 
@@ -341,6 +418,7 @@ impl ExposedThing {
             false,
             Occurrence {
                 member: name,
+                resource: Map::new(),
                 data: Some(value),
             },
             None,
@@ -353,10 +431,18 @@ impl ExposedThing {
         data: Option<Value>,
         responses: Option<Arc<dyn Responses>>,
     ) -> Result<Vec<Receipt>> {
-        self.publish(true, Occurrence { member: name, data }, responses)
+        self.publish(
+            true,
+            Occurrence {
+                member: name,
+                resource: Map::new(),
+                data,
+            },
+            responses,
+        )
     }
 
-    fn publish(
+    pub fn publish(
         &self,
         event: bool,
         occurrence: Occurrence,
@@ -367,6 +453,30 @@ impl ExposedThing {
             .description()
             .structure()
             .check_occurrence(event, &occurrence)?;
+        let scope = if event {
+            Scope::Event(occurrence.member.clone())
+        } else {
+            Scope::Property(occurrence.member.clone())
+        };
+        let required = self.sources.get(&scope).ok_or(Failure::Unsupported)?;
+        if required.len() != occurrence.resource.len()
+            || required
+                .iter()
+                .any(|n| !occurrence.resource.contains_key(n))
+        {
+            return Err(Failure::InvalidData);
+        }
+        if responses.is_some()
+            && !matches!(
+                self.description().affordance(&scope).map(|a| &a.kind),
+                Some(description::AffordanceKind::Event {
+                    data_response: Some(_),
+                    ..
+                })
+            )
+        {
+            return Err(Failure::InvalidData);
+        }
         let occurrence = Arc::new(occurrence);
         let mut receipts = vec![];
         for (path, mount) in &self.mounts {

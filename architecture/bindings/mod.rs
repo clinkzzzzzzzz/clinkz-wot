@@ -11,6 +11,7 @@ mod http;
 mod mqtt;
 
 pub use http::{
-    ActionProfile, Http, HttpPublisher, HttpReply, HttpServer, HttpService, Listener, Pool,
+    ActionProfile, Http, HttpPayload, HttpPublisher, HttpReply, HttpServer, HttpService, Listener,
+    Pool,
 };
 pub use mqtt::{Broker, Joined, Receiver, Session};

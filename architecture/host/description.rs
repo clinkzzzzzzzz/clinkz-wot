@@ -9,6 +9,8 @@ pub struct Document {
 
 pub struct Page {
     pub documents: Vec<Document>,
+    /// Already resolved against this response location. Reapply retrieval
+    /// policy on every hop and bound pages independently of document size.
     pub next: Option<Name>,
 }
 
@@ -287,6 +289,35 @@ impl<'a> Form<'a> {
             .as_deref()
             .unwrap_or(&s.security)
     }
+    /// The current structured path validates ordinary values against the TD
+    /// before handoff. A protected body needs a distinct application schema.
+    /// Conservatively decline even a nested alternative with that overlap.
+    pub fn has_body_security(self) -> Result<bool> {
+        let mut pending: Vec<_> = self.security().iter().collect();
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name) {
+                continue;
+            }
+            match self
+                .td
+                .security_definitions()
+                .get(name)
+                .ok_or(Failure::InvalidDescription)?
+            {
+                SecurityScheme::Scheme { parameters, .. } => {
+                    if matches!(parameters.get("in"), Some(Value::Text(v)) if v.as_ref() == "body")
+                    {
+                        return Ok(true);
+                    }
+                }
+                SecurityScheme::AllOf(names) | SecurityScheme::OneOf(names) => {
+                    pending.extend(names)
+                }
+            }
+        }
+        Ok(false)
+    }
     pub(super) fn declaration(self, op: Operation) -> crate::FormOp<'a> {
         let scope = &self.td.structure().forms[self.slot].scope;
         crate::FormOp {
@@ -356,6 +387,16 @@ impl ThingDescription {
             Scope::Event(n) => self.events().get(n),
         }
     }
+    pub fn variable<'a>(&'a self, scope: &Scope, name: &str) -> Result<(Scope, &'a Schema)> {
+        if let Some(schema) = self.affordance(scope).and_then(|a| a.variables.get(name)) {
+            Ok((scope.clone(), schema))
+        } else {
+            Ok((
+                Scope::Thing,
+                self.variables().get(name).ok_or(Failure::InvalidData)?,
+            ))
+        }
+    }
     pub fn forms(&self) -> impl Iterator<Item = Form<'_>> {
         (0..self.0.forms.len()).map(|slot| self.form(slot))
     }
@@ -378,6 +419,7 @@ impl ThingDescription {
         Fixed {
             td: self.clone(),
             values: BTreeMap::new(),
+            required: BTreeMap::new(),
         }
     }
     pub fn draft(&self) -> Draft {
@@ -393,6 +435,7 @@ impl ThingDescription {
 pub struct Fixed {
     pub(super) td: ThingDescription,
     values: BTreeMap<Scope, Map<Value>>,
+    pub(super) required: BTreeMap<Key, std::collections::BTreeSet<(Scope, Name)>>,
 }
 
 impl Fixed {
@@ -416,6 +459,15 @@ impl Fixed {
         map.insert(name, value);
         Ok(())
     }
+    /// Require the selected mapping to preserve this fixed resource on
+    /// this operation, including an alias or a control using an issued token.
+    pub fn require(&mut self, key: Key, scope: Scope, name: Name) -> Result<()> {
+        if self.get(&scope, &name).is_none() || !self.td.structure().operations.contains_key(&key) {
+            return Err(Failure::InvalidData);
+        }
+        self.required.entry(key).or_default().insert((scope, name));
+        Ok(())
+    }
     pub fn get(&self, scope: &Scope, name: &str) -> Option<&Value> {
         self.values.get(scope)?.get(name)
     }
@@ -427,17 +479,8 @@ impl Fixed {
             return Err(Failure::InvalidData);
         }
         for name in form.variables() {
-            let (scope, schema) = match form.affordance().and_then(|a| a.variables.get(name)) {
-                Some(schema) => (&form.scope, schema),
-                None => (
-                    &Scope::Thing,
-                    self.td
-                        .variables()
-                        .get(name)
-                        .ok_or(Failure::InvalidDescription)?,
-                ),
-            };
-            if let Some(fixed) = self.get(scope, name) {
+            let (scope, schema) = self.td.variable(&form.scope, name)?;
+            if let Some(fixed) = self.get(&scope, name) {
                 if args.get(name).is_some_and(|v| v != fixed) {
                     return Err(Failure::Conflict);
                 }
@@ -474,7 +517,7 @@ pub struct Choices {
 /// A draft confers no right to consume, mount or provision anything.
 pub struct Draft {
     root: Map<Value>,
-    inherited: Option<Map<Value>>,
+    inherited: Option<Derivation>,
 }
 
 impl Draft {
@@ -508,6 +551,19 @@ impl Draft {
     }
 }
 
+/// Expansion records inherited semantic obligations at their final scoped
+/// pointers, including the origin and context of EACH imported occurrence.
+/// A new deployment-relative endpoint has no inherited absolute target.
+struct Derivation {
+    partial: Map<Value>,
+    origins: Map<Provenance>,
+}
+struct Provenance {
+    source: Option<Name>,
+    contexts: Map<Value>,
+    resolved_reference: Option<Name>,
+}
+
 pub struct Processor {
     pub max_document_bytes: usize,
     pub max_depth: usize,
@@ -531,10 +587,10 @@ impl Processor {
 
     pub fn derive_partial(&self, model: &ThingModel, choices: Choices) -> Result<Draft> {
         let expanded = self.expand(&model.partial, model.origin.as_deref())?;
-        let root = specialize(expanded, choices.substitutions, choices.optional)?;
+        let inherited = specialize(expanded, choices.substitutions, choices.optional)?;
         Ok(Draft {
-            inherited: Some(root.clone()),
-            root,
+            root: inherited.partial.clone(),
+            inherited: Some(inherited),
         })
     }
 
@@ -546,15 +602,36 @@ impl Processor {
         uri: Option<Name>,
         prototype: Option<&ThingDescription>,
     ) -> Result<ThingDescription> {
+        let td = self.interpret(draft.root, uri, prototype)?;
         if let Some(original) = draft.inherited {
-            self.check_derivation(&original, &draft.root)?;
+            self.check_derivation(&original, &td)?;
         }
-        self.interpret(draft.root, uri, prototype)
+        Ok(td)
     }
 
-    fn check_derivation(&self, _inherited: &Map<Value>, _completed: &Map<Value>) -> Result<()> {
+    fn check_derivation(&self, inherited: &Derivation, completed: &ThingDescription) -> Result<()> {
+        for (pointer, origin) in &inherited.origins {
+            self.compare_meaning(pointer, origin, completed)?;
+        }
         todo!(
             "preserve required model constraints, contexts and security across edits and composition"
+        )
+    }
+
+    fn compare_meaning(
+        &self,
+        _pointer: &str,
+        origin: &Provenance,
+        completed: &ThingDescription,
+    ) -> Result<()> {
+        let _from = (&origin.source, &origin.contexts, &origin.resolved_reference);
+        let _to = (
+            completed.metadata(),
+            completed.contexts(),
+            completed.source(),
+        );
+        todo!(
+            "compare inherited terms under both scopes and bases, including moved or ambiguous references"
         )
     }
 
@@ -592,7 +669,7 @@ impl Processor {
         todo!("TM grammar including optional pointers and placeholders")
     }
 
-    fn expand(&self, _model: &Map<Value>, _origin: Option<&str>) -> Result<Map<Value>> {
+    fn expand(&self, _model: &Map<Value>, _origin: Option<&str>) -> Result<Derivation> {
         todo!(
             "resolve tm:extends and tm:ref from the supplied catalog, retain contexts, reject cycles, apply merge patches"
         )
@@ -600,10 +677,10 @@ impl Processor {
 }
 
 fn specialize(
-    _model: Map<Value>,
+    _model: Derivation,
     _substitutions: Map<Value>,
     _optional: Vec<Name>,
-) -> Result<Map<Value>> {
+) -> Result<Derivation> {
     todo!("retain required and selected affordances, substitute values, remove TM markers")
 }
 
@@ -664,6 +741,10 @@ fn validate_graph(td: &ThingDescription) -> Result<()> {
         "validate metadata, schemas, access flags, security cycles and locations, templates and reference resolution under the selected edition"
     )
 }
+
+#[cfg(any(test, architecture_examples))]
+#[path = "fixtures.rs"]
+pub mod fixtures;
 
 #[cfg(test)]
 #[path = "scenarios.rs"]

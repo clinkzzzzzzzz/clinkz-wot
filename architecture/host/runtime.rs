@@ -21,12 +21,34 @@ pub enum Peer {
 }
 
 pub struct Builder {
-    preparation: Arc<Preparation>,
+    preparation: Preparation,
     clients: Vec<Arc<dyn ClientBinding>>,
     servers: Vec<Arc<dyn ServerBinding>>,
 }
 
+/// A single bounded diagnostic. Form is the TD occurrence index. For group
+/// failures this locates a representative, not necessarily a unique culprit.
+#[derive(Clone, Copy, Debug)]
+pub struct Refusal {
+    pub role: crate::Role,
+    pub operation: Operation,
+    pub form: usize,
+    pub obligation: Obligation,
+    pub cause: Failure,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Obligation {
+    Family,
+    Behavior,
+    Provider,
+    Correlation,
+    Reservation,
+}
+
 pub(crate) struct Preparation {
+    pub steps: usize,
+    pub report: Option<Arc<dyn Fn(Refusal) + Send + Sync>>,
     pub scope: Arc<Run>,
     pub codecs: Vec<Arc<dyn Codec>>,
 }
@@ -37,10 +59,25 @@ impl Builder {
             closed: AtomicBool::new(false),
         });
         Self {
-            preparation: Arc::new(Preparation { scope, codecs }),
+            preparation: Preparation {
+                scope,
+                codecs,
+                steps: 65_536,
+                report: None,
+            },
             clients: vec![],
             servers: vec![],
         }
+    }
+    /// One fresh allowance per complete selection. This bounds search units,
+    /// not time, document processing, byte storage or provider internals.
+    pub fn selection_limit(mut self, steps: usize) -> Self {
+        self.preparation.steps = steps;
+        self
+    }
+    pub fn on_refusal(mut self, report: impl Fn(Refusal) + Send + Sync + 'static) -> Self {
+        self.preparation.report = Some(Arc::new(report));
+        self
     }
     pub fn client(mut self, binding: impl ClientBinding + 'static) -> Self {
         self.clients.push(Arc::new(binding));
@@ -53,18 +90,19 @@ impl Builder {
 
     /// Existing SDKs keep their own progress and shutdown arrangements.
     pub fn build(self) -> Servient {
+        let preparation = Arc::new(self.preparation);
         let consumer = (!self.clients.is_empty()).then(|| Consumer {
-            preparation: self.preparation.clone(),
+            preparation: preparation.clone(),
             reusable: self.clients.iter().all(|b| b.reusable()),
             bindings: self.clients,
         });
         let producer = (!self.servers.is_empty()).then(|| Producer {
-            preparation: self.preparation.clone(),
+            preparation: preparation.clone(),
             reusable: self.servers.iter().all(|b| b.reusable()),
             bindings: self.servers,
         });
         Servient {
-            scope: self.preparation.scope.clone(),
+            scope: preparation.scope.clone(),
             consumer,
             producer,
             cleanup: Shutdown::default(),
@@ -252,7 +290,7 @@ impl Revoker {
 }
 
 pub(crate) struct Access {
-    target: Arc<Fixed>,
+    pub(super) target: Arc<Fixed>,
     scope: Arc<Run>,
     active: AtomicBool,
 }
