@@ -14,6 +14,18 @@ pub trait Session: Send + Sync {
     /// Check broker and audience, payload and delivery options, original
     /// membership and any control as one unit. Apply credentials internally.
     fn supports(&self, family: &Family<'_>) -> Result<bool>;
+    fn input(&self, _path: &PreparedForm, _name: &str) -> Input {
+        Input::Optional
+    }
+    fn confines(
+        &self,
+        _path: &PreparedForm,
+        _scope: &Scope,
+        _name: &str,
+        _value: &Value,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn subscribe<'a>(&'a self, call: &'a Exchange) -> BoxFuture<'a, Outcome<Joined>>;
 }
 
@@ -33,7 +45,9 @@ pub trait Receiver: Send {
     fn leave(&mut self, call: &Exchange) -> Outcome<()>;
 
     /// Resume observing that same attempt. Only native proof permits
-    /// Confirmed. Lost acknowledgements can leave Uncertain on error.
+    /// Confirmed. Match the original connection, packet and filter result.
+    /// A replacement may receive its own delivery of an in-flight message.
+    /// Lost acknowledgements can leave Uncertain on error.
     fn completion(&mut self) -> BoxFuture<'_, Outcome<()>>;
 }
 
@@ -73,6 +87,18 @@ impl<S: Session + 'static> ClientBinding for Broker<S> {
 }
 
 impl<S: Session + 'static> ClientMethod for Broker<S> {
+    fn input(&self, path: &PreparedForm, name: &str) -> Input {
+        self.session.input(path, name)
+    }
+    fn confines(
+        &self,
+        path: &PreparedForm,
+        scope: &Scope,
+        name: &str,
+        value: &Value,
+    ) -> Result<bool> {
+        self.session.confines(path, scope, name, value)
+    }
     fn start<'a>(&'a self, call: Exchange, _: &'a Request) -> BoxFuture<'a, Outcome<Started>> {
         Box::pin(async move {
             call.admit().map_err(Error::before)?;

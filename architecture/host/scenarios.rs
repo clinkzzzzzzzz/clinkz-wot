@@ -1097,3 +1097,51 @@ fn directional_projection_preserves_received_extensions_and_rejects_extra_input(
         Err(Failure::InvalidData)
     );
 }
+
+#[test]
+fn shutdown_polls_the_shared_driver_and_never_rejoins_completed_services() {
+    struct Managed {
+        driver: bool,
+        driven: Arc<AtomicBool>,
+        failed: bool,
+    }
+    impl runtime::Managed for Managed {
+        fn start(&mut self, b: Builder) -> BoxFuture<'_, Result<Builder>> {
+            Box::pin(async { Ok(b) })
+        }
+        fn close(&self) {}
+        fn join(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                if self.driver {
+                    assert!(!self.driven.swap(true, SeqCst));
+                } else {
+                    if !self.driven.load(SeqCst) {
+                        yield_once().await;
+                    }
+                    assert!(self.driven.load(SeqCst));
+                    if !std::mem::replace(&mut self.failed, true) {
+                        return Err(Failure::Cleanup);
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+    let driven = Arc::new(AtomicBool::new(false));
+    let service = |driver| {
+        Box::new(Managed {
+            driver,
+            driven: driven.clone(),
+            failed: false,
+        }) as Box<dyn runtime::Managed>
+    };
+    let mut startup = Builder::new(vec![]).supervise(vec![service(true), service(false)]);
+    let mut server = ready(startup.start()).ok().unwrap();
+    {
+        let mut joining = std::pin::pin!(server.shutdown());
+        assert!(poll(joining.as_mut()).is_pending());
+        assert!(driven.load(SeqCst));
+    }
+    assert_eq!(ready(server.shutdown()), Err(Failure::Cleanup));
+    ready(server.shutdown()).unwrap();
+}

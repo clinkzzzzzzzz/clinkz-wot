@@ -151,9 +151,12 @@ impl Startup {
             rollback: None,
         })?;
         for service in std::mem::take(&mut self.services) {
-            self.cleanup.pending.push(service);
+            self.cleanup.pending.push(Joining {
+                service,
+                joined: false,
+            });
             let current = self.cleanup.pending.last_mut().unwrap();
-            builder = match current.start(builder).await {
+            builder = match current.service.start(builder).await {
                 Ok(ready) => ready,
                 Err(cause) => {
                     let rollback = self.cleanup.finish().await.err();
@@ -172,9 +175,14 @@ impl Startup {
     }
 }
 
+struct Joining {
+    service: Box<dyn Managed>,
+    joined: bool,
+}
+
 #[derive(Default)]
 struct Shutdown {
-    pending: Vec<Box<dyn Managed>>,
+    pending: Vec<Joining>,
     closing: bool,
 }
 
@@ -183,22 +191,43 @@ impl Shutdown {
         if !self.closing {
             self.closing = true;
             for service in self.pending.iter().rev() {
-                service.close();
+                service.service.close();
             }
         }
     }
 
     async fn finish(&mut self) -> Result<()> {
         self.close();
+        // A client may need its driver's join to be polled. Signal every
+        // closure first, then poll all joins. A cancelled wait preserves each
+        // completed flag in the owner and drops only the borrowed observers.
         let mut result = Ok(());
-        for i in (0..self.pending.len()).rev() {
-            match self.pending[i].join().await {
-                Ok(()) => {
-                    self.pending.remove(i);
+        {
+            let mut joins: Vec<_> = self
+                .pending
+                .iter_mut()
+                .rev()
+                .filter(|entry| !entry.joined)
+                .map(|entry| (&mut entry.joined, entry.service.join()))
+                .collect();
+            std::future::poll_fn(|cx| {
+                joins.retain_mut(|(joined, join)| {
+                    match join.as_mut().poll(cx) {
+                        std::task::Poll::Pending => return true,
+                        std::task::Poll::Ready(Ok(())) => **joined = true,
+                        std::task::Poll::Ready(Err(e)) => result = result.and(Err(e)),
+                    }
+                    false
+                });
+                if joins.is_empty() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
                 }
-                Err(error) => result = result.and(Err(error)),
-            }
+            })
+            .await;
         }
+        self.pending.retain(|entry| !entry.joined);
         result
     }
 }

@@ -20,6 +20,7 @@ use wot::{
     },
 };
 
+mod broker;
 mod device;
 mod publication;
 mod requests;
