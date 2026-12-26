@@ -1,7 +1,7 @@
 //! Runtime configuration with std. A document, a prepared interface and a live Thing
 //! are independently usable values with different owners.
 use crate::{ActionState, Failure, Operation};
-pub use crate::{Branch, Error, Outcome, ResponseId, Termination};
+pub use crate::{Branch, Termination};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 pub mod binding;
@@ -14,9 +14,9 @@ pub mod provisioning;
 pub mod runtime;
 
 pub use consumer::{ConsumedThing, Consumer, Invocation, Subscription};
-pub use description::{Processor, ThingDescription, ThingModel};
+pub use description::{Fixed, Processor, Scope, ThingDescription, ThingModel};
 pub use producer::{Behavior, ExposedThing, Producer};
-pub use runtime::{Builder, Servient};
+pub use runtime::{Builder, Exchange, Origin, Peer, Revoker, Servient};
 
 pub type Name = Arc<str>;
 pub type Map<T> = BTreeMap<Name, T>;
@@ -102,27 +102,45 @@ impl Request {
     }
 }
 
-/// Deployment inputs remain outside the TD. A caller can supply a TD alone.
-pub struct TargetConfig {
-    pub td: ThingDescription,
-    pub principal: Option<Name>,
-    pub credential_set: Option<Name>,
-    pub routing: Map<Value>,
-    /// Persistent URI operands scoped to one Form.
-    pub variables: BTreeMap<usize, Map<Value>>,
+/// A classified host response keeps its exact TD and operation, even in an error.
+/// The provisioned representation uses coordinates relative to its trusted image.
+#[derive(Clone)]
+pub struct ResponseId {
+    pub(crate) td: ThingDescription,
+    pub(crate) slot: usize,
+    pub(crate) key: Key,
+    pub(crate) branch: Branch,
 }
 
-impl From<ThingDescription> for TargetConfig {
-    fn from(td: ThingDescription) -> Self {
-        Self {
-            td,
-            principal: None,
-            credential_set: None,
-            routing: Map::new(),
-            variables: BTreeMap::new(),
+impl ResponseId {
+    pub fn form(&self) -> description::Form<'_> {
+        self.td.form(self.slot)
+    }
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+    pub fn branch(&self) -> Branch {
+        self.branch
+    }
+    pub fn failed(&self, cause: Failure) -> Error {
+        Error {
+            response: Some(self.clone()),
+            ..Error::accepted(cause)
         }
     }
 }
+
+impl std::fmt::Debug for ResponseId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ResponseId")
+            .field(&self.key.op)
+            .field(&self.branch)
+            .finish()
+    }
+}
+
+pub type Error = crate::Error<ResponseId>;
+pub type Outcome<T> = std::result::Result<T, Error>;
 
 pub struct Options {
     pub variables: Map<Value>,

@@ -1,31 +1,43 @@
 use super::binding::*;
-use super::preparation::{Method, PreparedConsumer};
-use super::runtime::{Access, Exchange, Preparation, Purpose, Revoker};
+use super::preparation::{Method, PreparedConsumer, Selection};
+use super::runtime::{Access, Preparation};
 use super::*;
+use data::Payload;
 
 pub struct Consumer {
     pub(crate) preparation: Arc<Preparation>,
-    pub(crate) bindings: Vec<Arc<Compiler<dyn ClientBinding>>>,
+    pub(crate) reusable: bool,
+    pub(crate) bindings: Vec<Arc<dyn ClientBinding>>,
 }
 
 pub struct ConsumedThing {
-    methods: BTreeMap<Key, Method>,
+    selected: Arc<Selection>,
     owner: Arc<Access>,
 }
 
 impl Consumer {
     pub fn consume(&self, td: ThingDescription) -> Result<ConsumedThing> {
-        self.prepare(&td)?.attach(td)
+        self.consume_fixed(td.fixed())
     }
-}
+    pub fn consume_fixed(&self, target: Fixed) -> Result<ConsumedThing> {
+        self.activate(self.select(Arc::new(target))?)
+    }
 
-impl PreparedConsumer {
-    pub fn attach(&self, instance: impl Into<TargetConfig>) -> Result<ConsumedThing> {
-        let mut instance = instance.into();
-        let methods = self.select(&mut instance)?;
-        let owner = self.deployment.attach(instance)?;
+    /// Install an exact selection. If any provider can change its answer,
+    /// reconsider every provider, including earlier refusals.
+    pub fn attach(&self, prepared: &PreparedConsumer) -> Result<ConsumedThing> {
+        self.preparation.accepts(&prepared.scope)?;
+        let selected = if self.reusable {
+            prepared.selected.clone()
+        } else {
+            self.select(prepared.selected.target.clone())?
+        };
+        self.activate(selected)
+    }
+    fn activate(&self, selected: Arc<Selection>) -> Result<ConsumedThing> {
+        let owner = self.preparation.scope.stage(selected.target.clone())?;
         owner.activate()?;
-        Ok(ConsumedThing { methods, owner })
+        Ok(ConsumedThing { selected, owner })
     }
 }
 
@@ -57,19 +69,18 @@ impl ConsumedThing {
     async fn finite(&self, request: Request, options: Options) -> Outcome<Reply> {
         match self.execute(request, options).await? {
             Response::Finished(reply) => Ok(reply),
-            _ => unreachable!("a binding returned continuing work for a finite operation"),
+            _ => Err(Error::accepted(Failure::InvalidData)),
         }
     }
 
     fn prepare_call(&self, request: &Request, options: Options) -> Result<(&Method, Exchange)> {
         let method = self
+            .selected
             .methods
             .get(&request.key())
             .ok_or(Failure::Unsupported)?;
         let call = Exchange::new(&self.owner, method.primary.clone(), options)?;
-        method
-            .primary
-            .validate_request(self.description().interface(), request)?;
+        method.primary.validate_request(request)?;
         Ok((method, call))
     }
 
@@ -85,49 +96,102 @@ impl ConsumedThing {
         let (method, call) = self
             .prepare_call(&request, options)
             .map_err(Error::before)?;
-        let started = method.client.start(call, request).await?;
-        let path = |op| method.controls.get(&op).cloned();
-        Ok(match started {
-            Started::Finished(reply) => Response::Finished(reply),
+        let started = method.client.start(call, &request).await?;
+        let op = method.primary.key.op;
+        let subscription = op.subscription();
+        let path = |op| method.controls.iter().find(|p| p.key.op == op).cloned();
+        let check = |reply: &Reply, payload: Payload<'_>| {
+            method
+                .primary
+                .validate_reply(payload, reply)
+                .and_then(|_| self.owner.check())
+                .map_err(|cause| reply.response.failed(cause))
+        };
+        match started {
+            Started::Finished(reply) => {
+                check(&reply, Payload::Finished(&request))?;
+                if subscription
+                    && !matches!(
+                        reply.response.branch(),
+                        Branch::Additional { success: false, .. }
+                    )
+                {
+                    return Err(reply.response.failed(Failure::InvalidData));
+                }
+                Ok(Response::Finished(reply))
+            }
             Started::Accepted {
                 acknowledgement,
                 control,
-            } => Response::Accepted {
-                acknowledgement,
-                invocation: control.map(|control| Invocation {
-                    owner: self.owner.clone(),
-                    control,
-                    query: path(Operation::QueryAction),
-                    cancel: path(Operation::CancelAction),
-                }),
-            },
+            } => {
+                if op != Operation::InvokeAction
+                    || (control.is_none() && !method.controls.is_empty())
+                    || matches!(
+                        acknowledgement.response.branch(),
+                        Branch::Additional { success: false, .. }
+                    )
+                    || !method.primary.accepts_continuation(true)
+                {
+                    return Err(acknowledgement.response.failed(Failure::InvalidData));
+                }
+                check(&acknowledgement, Payload::Acknowledgement)?;
+                Ok(Response::Accepted {
+                    acknowledgement,
+                    invocation: control.map(|control| Invocation {
+                        owner: self.owner.clone(),
+                        control,
+                        query: path(Operation::QueryAction),
+                        cancel: path(Operation::CancelAction),
+                    }),
+                })
+            }
             Started::Subscribed {
                 acknowledgement,
                 source,
-            } => Response::Subscribed {
-                acknowledgement,
-                subscription: Subscription {
-                    owner: self.owner.clone(),
-                    source,
-                    path: method.primary.clone(),
-                    stop: method.controls.values().next().cloned(),
-                },
-            },
-        })
+            } => {
+                if !subscription
+                    || acknowledgement.as_ref().is_some_and(|a| {
+                        matches!(
+                            a.response.branch(),
+                            Branch::Additional { success: false, .. }
+                        )
+                    })
+                {
+                    return Err(acknowledgement.as_ref().map_or_else(
+                        || Error::accepted(Failure::InvalidData),
+                        |a| a.response.failed(Failure::InvalidData),
+                    ));
+                }
+                if let Some(reply) = &acknowledgement {
+                    check(reply, Payload::Acknowledgement)?;
+                } else {
+                    self.owner.check().map_err(Error::accepted)?;
+                }
+                Ok(Response::Subscribed {
+                    acknowledgement,
+                    subscription: Subscription {
+                        owner: self.owner.clone(),
+                        source,
+                        path: method.primary.clone(),
+                        stop: method.controls.first().cloned(),
+                    },
+                })
+            }
+        }
     }
 
     /// Keep this weak capability if a continuing interaction is handed off.
     /// Drop of the original handle only releases its methods and target share.
-    pub fn revoker(&self) -> Revoker {
+    pub fn revoker(&mut self) -> Revoker {
         self.owner.revoker()
     }
-    pub fn revoke(&self) {
+    pub fn revoke(&mut self) {
         self.owner.revoke();
     }
 }
 
 /// The adapter owns the original invocation token. Dropping control does
-/// not instruct the remote Thing to cancel. Each later use needs a new grant.
+/// not instruct the remote Thing to cancel. Each later use must satisfy its own security requirements.
 pub struct Invocation {
     owner: Arc<Access>,
     control: Box<dyn ActionControl>,
@@ -156,11 +220,21 @@ impl Invocation {
 
     pub async fn query(&self, options: Options) -> Outcome<QueryResult> {
         let call = self.call(&self.query, options).map_err(Error::before)?;
-        self.control.query(call).await
+        let path = call.path.clone();
+        let result = self.control.query(call).await?;
+        path.validate_reply(Payload::Query(result.status.as_ref()), &result.reply)
+            .and_then(|_| self.owner.check())
+            .map_err(|e| result.reply.response.failed(e))?;
+        Ok(result)
     }
     pub async fn cancel(&self, options: Options) -> Outcome<Reply> {
         let call = self.call(&self.cancel, options).map_err(Error::before)?;
-        self.control.cancel(call).await
+        let path = call.path.clone();
+        let reply = self.control.cancel(call).await?;
+        path.validate_reply(Payload::Control, &reply)
+            .and_then(|_| self.owner.check())
+            .map_err(|e| reply.response.failed(e))?;
+        Ok(reply)
     }
 }
 
@@ -177,6 +251,7 @@ pub struct StopReport {
 }
 
 pub struct Notification {
+    pub peer: Peer,
     pub occurrence: Occurrence,
     pub reply: Option<EventReply>,
 }
@@ -189,27 +264,34 @@ pub struct EventReply {
 }
 
 impl EventReply {
-    fn grant(&self, value: &Value) -> Result<runtime::Grant> {
-        self.owner.check()?;
-        let interface = self.owner.description().interface();
-        let event = interface
-            .events
-            .get(&self.member)
-            .ok_or(Failure::InvalidData)?;
-        let description::AffordanceKind::Event {
-            data_response: Some(schema),
-            ..
-        } = &event.kind
-        else {
-            return Err(Failure::Unsupported);
-        };
-        schema.check(data::Direction::ToThing, value)?;
-        self.owner
-            .authorize(Purpose::Send, &self.path, self.original.destination())
+    pub fn form(&self) -> description::Form<'_> {
+        self.path.form()
     }
     pub async fn send(self, value: Value) -> Outcome<()> {
-        let grant = self.grant(&value).map_err(Error::before)?;
-        self.original.send(grant, value).await
+        let schema = self
+            .path
+            .event_response(&self.member)
+            .map_err(Error::before)?;
+        schema
+            .check(data::Direction::ToThing, &value)
+            .map_err(Error::before)?;
+        self.owner.check().map_err(Error::before)?;
+        self.original.send(value).await
+    }
+}
+
+impl PreparedForm {
+    pub(super) fn event_response(&self, member: &str) -> Result<&description::Schema> {
+        if !self.declaration().delivers(member, true) {
+            return Err(Failure::InvalidData);
+        }
+        match self.td.events().get(member).map(|a| &a.kind) {
+            Some(description::AffordanceKind::Event {
+                data_response: Some(schema),
+                ..
+            }) => Ok(schema),
+            _ => Err(Failure::Unsupported),
+        }
     }
 }
 
@@ -238,12 +320,15 @@ impl Subscription {
             return Err(Error::accepted(Failure::InvalidData));
         }
         self.description()
-            .interface()
+            .structure()
             .check_occurrence(event, &item.occurrence)
             .map_err(Error::accepted)?;
-        self.owner
-            .authorize(Purpose::Disclose, &self.path, &item.peer)
-            .map_err(Error::accepted)?;
+        if item.respond.is_some() {
+            self.path
+                .event_response(&item.occurrence.member)
+                .map_err(Error::accepted)?;
+        }
+        self.owner.check().map_err(Error::accepted)?;
         let reply = item.respond.map(|original| EventReply {
             owner: self.owner.clone(),
             path: self.path.clone(),
@@ -251,9 +336,22 @@ impl Subscription {
             original,
         });
         Ok(Some(Notification {
+            peer: item.peer,
             occurrence: item.occurrence,
             reply,
         }))
+    }
+
+    /// Unlike stop, observing previously accepted teardown needs no new
+    /// Exchange. This may remain available after local retirement.
+    pub async fn settle(&mut self) -> Outcome<Termination> {
+        if matches!(
+            self.termination(),
+            Termination::Pending | Termination::Uncertain
+        ) {
+            self.source.settle().await?;
+        }
+        Ok(self.termination())
     }
 
     /// Invalid input leaves the receiver untouched. After failure or
@@ -264,10 +362,14 @@ impl Subscription {
             .stop
             .as_ref()
             .ok_or_else(|| Error::before(Failure::Unsupported))?;
-        path.validate_stop(self.description().interface(), input.as_ref())
-            .map_err(Error::before)?;
+        path.validate_stop(input.as_ref()).map_err(Error::before)?;
         let call = Exchange::new(&self.owner, path.clone(), options).map_err(Error::before)?;
         let reply = self.source.stop(call, input).await?;
+        if let Some(v) = &reply {
+            path.validate_reply(Payload::Control, v)
+                .and_then(|_| self.owner.check())
+                .map_err(|cause| v.response.failed(cause))?;
+        }
         Ok(StopReport {
             termination: self.termination(),
             reply,

@@ -1,0 +1,1049 @@
+//! Executable architectural counterexamples. Start at the projection boundary
+//! with hand-built semantic fixtures. No JSON parser, live SDK or executor.
+use super::*;
+use crate::{Dispatch, Role};
+use Operation::*;
+use binding::*;
+use consumer::Response;
+use producer::*;
+use std::{
+    future::Future,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+
+fn poll<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    match poll(std::pin::pin!(future)) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("unexpected suspension"),
+    }
+}
+fn options() -> Options {
+    Options {
+        variables: Map::new(),
+        deadline: Instant::now() + Duration::from_secs(60),
+    }
+}
+fn text(v: &str) -> Value {
+    Value::Text(v.into())
+}
+fn string() -> Schema {
+    Schema {
+        terms: Map::from([("type".into(), text("string"))]),
+        alternatives: vec![],
+        properties: Map::new(),
+        items: vec![],
+        read_only: false,
+        write_only: false,
+    }
+}
+fn expected() -> ExpectedResponse {
+    ExpectedResponse {
+        media_type: "application/json".into(),
+        schema: None,
+        success: false,
+        terms: Map::new(),
+    }
+}
+fn property() -> Scope {
+    Scope::Property("x".into())
+}
+fn action() -> Scope {
+    Scope::Action("x".into())
+}
+fn event() -> Scope {
+    Scope::Event("x".into())
+}
+
+fn projected(
+    edition: Edition,
+    rows: &[(Scope, &[Operation], &str)],
+    prototype: Option<&ThingDescription>,
+) -> Result<ThingDescription> {
+    let mut s = Structure {
+        edition,
+        contexts: Map::new(),
+        profiles: vec![],
+        links: vec![],
+        schemas: Map::new(),
+        security_definitions: Map::from([
+            (
+                "both".into(),
+                SecurityScheme::AllOf(vec!["user".into(), "key".into()]),
+            ),
+            (
+                "user".into(),
+                SecurityScheme::Scheme {
+                    scheme: "basic".into(),
+                    parameters: Map::new(),
+                },
+            ),
+            (
+                "key".into(),
+                SecurityScheme::Scheme {
+                    scheme: "apikey".into(),
+                    parameters: Map::new(),
+                },
+            ),
+        ]),
+        security: vec!["both".into()],
+        variables: Map::from([("id".into(), string())]),
+        properties: Map::new(),
+        actions: Map::new(),
+        events: Map::new(),
+        forms: vec![],
+        operations: BTreeMap::new(),
+    };
+    let mut addresses = vec![];
+    for (scope, ops, href) in rows {
+        let affordance = |kind| InteractionAffordance {
+            kind,
+            variables: Map::new(),
+            terms: Map::new(),
+        };
+        match scope {
+            Scope::Property(n) => {
+                let mut a = affordance(AffordanceKind::Property {
+                    schema: Arc::new(string()),
+                    observable: true,
+                });
+                a.variables.insert("id".into(), string());
+                s.properties.insert(n.clone(), a);
+            }
+            Scope::Action(n) => {
+                s.actions.insert(
+                    n.clone(),
+                    affordance(AffordanceKind::Action {
+                        input: None,
+                        output: None,
+                        safe: false,
+                        idempotent: false,
+                        synchronous: None,
+                    }),
+                );
+            }
+            Scope::Event(n) => {
+                s.events.insert(
+                    n.clone(),
+                    affordance(AffordanceKind::Event {
+                        subscription: None,
+                        data: None,
+                        data_response: Some(Arc::new(string())),
+                        cancellation: None,
+                    }),
+                );
+            }
+            Scope::Thing => (),
+        }
+        s.forms.push(FormTerms {
+            scope: scope.clone(),
+            operations: ops.to_vec(),
+            media_type: "application/json".into(),
+            coding: None,
+            subprotocol: None,
+            declared_security: (*scope == Scope::Thing).then(|| vec!["key".into()]),
+            scopes: vec![],
+            response: expected(),
+            additional: vec![expected()],
+        });
+        addresses.push(OccurrenceTerms {
+            href: (*href).into(),
+            scheme: "test".into(),
+            declared: Map::from([("href".into(), text(href))]),
+            expanded: Map::new(),
+            ordinary_variables: if href.contains("{id}") {
+                vec!["id".into()]
+            } else {
+                vec![]
+            },
+        });
+    }
+    s.index()?;
+    assemble(
+        s,
+        Metadata {
+            id: None,
+            title: "fixture".into(),
+            base: None,
+            retrieved_from: None,
+        },
+        addresses,
+        Map::new(),
+        prototype,
+    )
+}
+fn td(rows: &[(Scope, &[Operation], &str)]) -> ThingDescription {
+    projected(Edition::Td11, rows, None).unwrap()
+}
+
+#[test]
+fn defaults_root_and_shadowed_operands() {
+    let old = projected(Edition::Td10, &[(event(), &[], "events")], None).unwrap();
+    assert_eq!(old.operations().count(), 1);
+    assert!(projected(Edition::Td11, &[(Scope::Thing, &[], "all")], None).is_err());
+    let td = td(&[
+        (event(), &[], "event/{id}"),
+        (property(), &[], "prop/{id}"),
+        (Scope::Thing, &[ReadAllProperties], "all/{id}"),
+    ]);
+    assert_eq!(td.operations().count(), 5);
+    let root = td.root_forms().next().unwrap();
+    assert_eq!(root.security()[0].as_ref(), "key");
+    let e = td.forms_at(event()).next().unwrap();
+    assert!(matches!(
+        td.security_definitions()[&e.security()[0]],
+        SecurityScheme::AllOf(_)
+    ));
+    let mut fixed = td.fixed();
+    fixed
+        .set(Scope::Thing, "id".into(), text("device"))
+        .unwrap();
+    fixed.set(property(), "id".into(), text("local")).unwrap();
+    for f in td.forms() {
+        let mut args = Map::new();
+        fixed.merge(f, &mut args).unwrap();
+        assert!(
+            args["id"]
+                == text(if f.scope == property() {
+                    "local"
+                } else {
+                    "device"
+                })
+        );
+    }
+    assert_eq!(
+        fixed.merge(root, &mut Map::from([("id".into(), text("other"))])),
+        Err(Failure::Conflict)
+    );
+    assert!(
+        fixed
+            .merge(e, &mut Map::from([("secret".into(), text("x"))]))
+            .is_err()
+    );
+}
+
+struct Client<F>(bool, F);
+impl<F: Fn(&Family<'_>) -> Result<bool> + Send + Sync + 'static> ClientBinding for Client<F> {
+    fn reusable(&self) -> bool {
+        self.0
+    }
+    fn qualify(self: Arc<Self>, family: Family<'_>) -> Result<Option<Arc<dyn ClientMethod>>> {
+        if !(self.1)(&family)? {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Method)))
+    }
+}
+
+struct Method;
+impl ClientMethod for Method {
+    fn open(&self, call: Exchange) -> BoxFuture<'_, Outcome<data::Stream>> {
+        Box::pin(async move {
+            call.admit().map_err(Error::before)?;
+            data::Stream::new(call, Box::new(Partial), None)
+        })
+    }
+    fn start<'a>(&'a self, call: Exchange, _: &'a Request) -> BoxFuture<'a, Outcome<Started>> {
+        Box::pin(async move {
+            call.admit().map_err(Error::before)?;
+            let path = call.path();
+            if path.key().op.subscription() {
+                return Ok(Started::Subscribed {
+                    acknowledgement: None,
+                    source: Box::new(Receiver {
+                        first: true,
+                        observation: path.key().op == ObserveProperty,
+                        state: Termination::Receiving,
+                    }),
+                });
+            }
+            let response = path.response(Some(0)).map_err(Error::accepted)?;
+            if path.form().href() == "broken" {
+                return Err(response.failed(Failure::Transport));
+            }
+            Ok(Started::Finished(Reply {
+                response,
+                value: None,
+            }))
+        })
+    }
+}
+fn invoke(t: &ConsumedThing) -> Outcome<Reply> {
+    match ready(t.execute(
+        Request::Invoke {
+            action: "x".into(),
+            input: None,
+        },
+        options(),
+    ))? {
+        Response::Finished(r) => Ok(r),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn exact_reuse_is_local_but_replacement_reconsiders_declines() {
+    let a = td(&[(action(), &[], "unsupported"), (action(), &[], "fallback")]);
+    let b = projected(
+        Edition::Td11,
+        &[(action(), &[], "preferred"), (action(), &[], "fallback")],
+        Some(&a),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&a.0.structure, &b.0.structure));
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let svc = Builder::new(vec![])
+        .client(Client(true, move |f: &Family<'_>| {
+            calls.fetch_add(1, SeqCst);
+            Ok(f.start.form().href() != "unsupported")
+        }))
+        .build();
+    let c = svc.consumer().unwrap();
+    let prepared = c.prepare(&a).unwrap();
+    let mut first = c.attach(&prepared).unwrap();
+    let other = c.attach(&prepared).unwrap();
+    assert_eq!(count.load(SeqCst), 2);
+    first.revoke();
+    assert_eq!(invoke(&first).err().unwrap().cause, Failure::Retired);
+    assert_eq!(invoke(&other).unwrap().response.form().href(), "fallback");
+    assert_eq!(
+        invoke(&c.consume(b).unwrap())
+            .unwrap()
+            .response
+            .form()
+            .href(),
+        "preferred"
+    );
+    assert_eq!(count.load(SeqCst), 3);
+    let foreign = Builder::new(vec![])
+        .client(Client(true, |_: &Family<'_>| Ok(true)))
+        .build();
+    assert!(matches!(
+        foreign.consumer().unwrap().attach(&prepared),
+        Err(Failure::Conflict)
+    ));
+    drop(svc);
+    assert_eq!(invoke(&other).err().unwrap().cause, Failure::Retired);
+}
+
+#[test]
+fn a_changed_negative_answer_even_on_the_same_td() {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let state = enabled.clone();
+    let svc = Builder::new(vec![])
+        .client(Client(false, move |f: &Family<'_>| {
+            Ok(f.start.form().href() == "fallback" || state.load(SeqCst))
+        }))
+        .build();
+    let c = svc.consumer().unwrap();
+    let td = td(&[(action(), &[], "first"), (action(), &[], "fallback")]);
+    let p = c.prepare(&td).unwrap();
+    enabled.store(true, SeqCst);
+    assert_eq!(
+        invoke(&c.attach(&p).unwrap())
+            .unwrap()
+            .response
+            .form()
+            .href(),
+        "first"
+    );
+}
+
+#[test]
+fn exact_control_tuple_and_failure_evidence() {
+    let td = td(&[
+        (action(), &[InvokeAction], "broken"),
+        (action(), &[QueryAction], "q1"),
+        (action(), &[QueryAction], "q2"),
+        (action(), &[CancelAction], "c"),
+    ]);
+    let svc = Builder::new(vec![])
+        .client(Client(true, |f: &Family<'_>| {
+            let [q, c] = f.controls else { return Ok(false) };
+            Ok(q.form().href() == "q2" && c.form().href() == "c")
+        }))
+        .build();
+    let c = svc.consumer().unwrap();
+    let error = invoke(&c.consume(td).unwrap()).err().unwrap();
+    assert_eq!(error.dispatch, Dispatch::Accepted);
+    let id = error.response.unwrap();
+    assert_eq!(id.form().href(), "broken");
+    assert_eq!(
+        id.branch(),
+        Branch::Additional {
+            index: 0,
+            success: false
+        }
+    );
+}
+
+struct Receiver {
+    first: bool,
+    observation: bool,
+    state: Termination,
+}
+struct Responder;
+impl Respond for Responder {
+    fn send(self: Box<Self>, _: Value) -> BoxFuture<'static, Outcome<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+fn peer() -> Peer {
+    Peer::Authenticated {
+        endpoint: "service".into(),
+        issuer: "test".into(),
+        subject: "tenant".into(),
+    }
+}
+
+impl Source for Receiver {
+    fn settle(&mut self) -> BoxFuture<'_, Outcome<()>> {
+        Box::pin(async move {
+            assert_eq!(self.state, Termination::Pending);
+            self.state = Termination::Confirmed;
+            Ok(())
+        })
+    }
+    fn termination(&self) -> Termination {
+        self.state
+    }
+    fn next(&mut self) -> BoxFuture<'_, Outcome<Option<Delivery>>> {
+        Box::pin(async move {
+            if self.state != Termination::Receiving {
+                return Ok(None);
+            }
+            if self.first {
+                self.first = false;
+                yield_once().await;
+            }
+            Ok(Some(Delivery {
+                peer: peer(),
+                occurrence: Occurrence {
+                    member: "x".into(),
+                    data: self.observation.then(|| text("value")),
+                },
+                respond: Some(Box::new(Responder)),
+            }))
+        })
+    }
+    fn stop(&mut self, call: Exchange, _: Option<Value>) -> BoxFuture<'_, Outcome<Option<Reply>>> {
+        Box::pin(async move {
+            call.admit().map_err(Error::before)?;
+            if self.state == Termination::Receiving {
+                self.state = Termination::Pending;
+                yield_once().await;
+            }
+            self.state = Termination::Detached;
+            Ok(None)
+        })
+    }
+}
+async fn yield_once() {
+    let mut started = false;
+    std::future::poll_fn(move |cx| {
+        if started {
+            Poll::Ready(())
+        } else {
+            started = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+fn subscribe(thing: &ConsumedThing, request: Request) -> Subscription {
+    match ready(thing.execute(request, options())).unwrap() {
+        Response::Subscribed { subscription, .. } => subscription,
+        _ => panic!(),
+    }
+}
+fn events(t: &ConsumedThing) -> Subscription {
+    subscribe(
+        t,
+        Request::Subscribe {
+            event: "x".into(),
+            input: None,
+        },
+    )
+}
+fn consumer_service() -> Servient {
+    Builder::new(vec![])
+        .client(Client(true, |_: &Family<'_>| Ok(true)))
+        .build()
+}
+
+#[test]
+fn delegated_receiver_and_independent_reply_observe_local_retirement() {
+    let svc = consumer_service();
+    let mut t = svc
+        .consumer()
+        .unwrap()
+        .consume(td(&[(event(), &[], "e")]))
+        .unwrap();
+    let revoke = t.revoker();
+    let mut a = events(&t);
+    let mut b = events(&t);
+    drop(t);
+    let mut delivery = std::pin::pin!(a.next());
+    assert!(poll(delivery.as_mut()).is_pending());
+    let reply = ready(delivery).unwrap().unwrap().reply.unwrap();
+    let mut waiting = std::pin::pin!(b.next());
+    assert!(poll(waiting.as_mut()).is_pending());
+    revoke.revoke();
+    let err = ready(waiting).err().unwrap();
+    assert_eq!(
+        (err.cause, err.dispatch),
+        (Failure::Retired, Dispatch::Accepted)
+    );
+    assert_eq!(
+        ready(reply.send(text("answer"))).unwrap_err().dispatch,
+        Dispatch::Excluded
+    );
+}
+
+#[test]
+fn interrupted_stop_keeps_membership_and_issued_reply() {
+    let svc = consumer_service();
+    let t = svc
+        .consumer()
+        .unwrap()
+        .consume(td(&[(event(), &[], "e")]))
+        .unwrap();
+    let mut a = events(&t);
+    let mut next = Box::pin(a.next());
+    assert!(poll(next.as_mut()).is_pending());
+    let notice = ready(next).unwrap().unwrap();
+    assert!(ready(a.stop(Some(text("extra")), options())).is_err());
+    assert_eq!(a.termination(), Termination::Receiving);
+    {
+        let mut stop = std::pin::pin!(a.stop(None, options()));
+        assert!(poll(stop.as_mut()).is_pending());
+    }
+    assert_eq!(a.termination(), Termination::Pending);
+    let result = ready(a.stop(None, options())).unwrap();
+    assert_eq!(result.termination, Termination::Detached);
+    assert!(ready(a.next()).unwrap().is_none());
+    drop(a);
+    ready(notice.reply.unwrap().send(text("answer"))).unwrap();
+}
+
+#[test]
+fn same_named_property_cannot_issue_an_event_reply() {
+    let svc = consumer_service();
+    let t = svc
+        .consumer()
+        .unwrap()
+        .consume(td(&[
+            (event(), &[], "e"),
+            (property(), &[ObserveProperty], "p"),
+        ]))
+        .unwrap();
+    let mut a = subscribe(&t, Request::Observe("x".into()));
+    let mut next = std::pin::pin!(a.next());
+    assert!(poll(next.as_mut()).is_pending());
+    assert_eq!(ready(next).err().unwrap().cause, Failure::InvalidData);
+}
+
+#[test]
+fn orphan_controls_and_denials_do_not_fall_back() {
+    let svc = consumer_service();
+    assert!(
+        svc.consumer()
+            .unwrap()
+            .consume(td(&[(action(), &[CancelAction], "cancel")]))
+            .is_err()
+    );
+    let svc = Builder::new(vec![])
+        .client(Client(false, |_: &Family<'_>| Err(Failure::Denied)))
+        .client(Client(true, |_: &Family<'_>| Ok(true)))
+        .build();
+    assert!(matches!(
+        svc.consumer()
+            .unwrap()
+            .consume(td(&[(action(), &[], "invoke")])),
+        Err(Failure::Denied)
+    ));
+}
+
+#[test]
+fn invalid_and_foreign_response_coordinates_are_rejected() {
+    let svc = consumer_service();
+    let c = svc.consumer().unwrap();
+    let a = c.prepare(&td(&[(action(), &[], "a")])).unwrap();
+    let b = c.prepare(&td(&[(action(), &[], "b")])).unwrap();
+    let path = |p: &preparation::PreparedConsumer| {
+        p.selected.methods.values().next().unwrap().primary.clone()
+    };
+    let reply = Reply {
+        response: path(&a).response(None).unwrap(),
+        value: None,
+    };
+    assert!(
+        path(&b)
+            .validate_reply(data::Payload::Acknowledgement, &reply)
+            .is_err()
+    );
+    let error = path(&a).decode_reply(Some(42), Ok(None)).err().unwrap();
+    assert_eq!(error.cause, Failure::InvalidData);
+    assert!(error.response.is_none());
+}
+
+// A test listener holds one concrete reservation per mount. Captured ingress
+// may outlive that reservation, just like a request waiting for its body.
+#[derive(Default)]
+struct Listener {
+    captured: Mutex<Vec<Arc<Ingress>>>,
+    reservations: AtomicUsize,
+    handler_calls: AtomicUsize,
+}
+struct Publisher(Arc<Listener>);
+impl ServerBinding for Publisher {
+    fn reusable(&self) -> bool {
+        true
+    }
+    fn qualify(self: Arc<Self>, path: &PreparedForm) -> Result<Option<Arc<dyn ServerMethod>>> {
+        if path.form().href() == "unsupported" {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Route(
+            self.0.clone(),
+            path.key().op == InvokeAction,
+        ))))
+    }
+}
+impl Resolver for Listener {
+    fn connects(&self, _: &PreparedForm, _: &PreparedForm) -> bool {
+        true
+    }
+}
+struct Route(Arc<Listener>, bool);
+impl ServerMethod for Route {
+    fn continues(&self) -> bool {
+        self.1
+    }
+    fn resolver(&self) -> Option<Arc<dyn Resolver>> {
+        Some(self.0.clone())
+    }
+    fn mount(&self, ingress: Ingress) -> BoxFuture<'_, Result<Box<dyn Mount>>> {
+        Box::pin(async move {
+            assert_eq!(ingress.check_admission(), Err(Failure::Retired));
+            if ingress.path().form().href() == "conflict" {
+                return Err(Failure::Conflict);
+            }
+            let pending = ingress.path().form().href() == "pending";
+            self.0.captured.lock().unwrap().push(Arc::new(ingress));
+            self.0.reservations.fetch_add(1, SeqCst);
+            let mount = Box::new(Reservation(self.0.clone()));
+            if pending {
+                yield_once().await;
+            }
+            Ok(mount as Box<dyn Mount>)
+        })
+    }
+}
+struct Reservation(Arc<Listener>);
+impl Mount for Reservation {}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.reservations.fetch_sub(1, SeqCst);
+    }
+}
+
+struct BehaviorProbe;
+impl Behavior for BehaviorProbe {
+    fn supports(&self, _: &PreparedForm) -> bool {
+        true
+    }
+    fn handle<'a>(
+        &'a self,
+        _: &'a Peer,
+        path: &'a PreparedForm,
+        _: &'a Request,
+        _: Options,
+    ) -> BoxFuture<'a, Result<Handled>> {
+        Box::pin(async move {
+            yield_once().await;
+            Ok(Handled::Finished(Reply {
+                response: path.response(None)?,
+                value: None,
+            }))
+        })
+    }
+}
+struct Return;
+impl ReturnPath for Return {
+    fn deliver(self: Box<Self>, _: Origin, _: Answer) -> BoxFuture<'static, Outcome<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+impl Job for Listener {
+    fn query<'a>(
+        &'a self,
+        _: &'a Peer,
+        path: &'a PreparedForm,
+    ) -> BoxFuture<'a, Result<QueryResult>> {
+        self.handler_calls.fetch_add(1, SeqCst);
+        Box::pin(async move {
+            Ok(QueryResult {
+                reply: Reply {
+                    response: path.response(Some(0))?,
+                    value: None,
+                },
+                status: None,
+            })
+        })
+    }
+    fn cancel<'a>(&'a self, caller: &'a Peer, _: &'a PreparedForm) -> BoxFuture<'a, Result<Reply>> {
+        self.handler_calls.fetch_add(1, SeqCst);
+        assert!(matches!(caller,Peer::Authenticated{subject,..} if subject.as_ref()=="tenant"));
+        Box::pin(async { Err(Failure::Denied) })
+    }
+}
+
+#[test]
+fn producer_requires_every_form_and_rolls_back_partial_mounts() {
+    let listener = Arc::new(Listener::default());
+    let svc = Builder::new(vec![])
+        .server(Publisher(listener.clone()))
+        .build();
+    let p = svc.producer().unwrap();
+    let both = |other: &str| td(&[(action(), &[], "first"), (action(), &[], other)]);
+    assert!(matches!(
+        p.prepare(&both("unsupported")),
+        Err(Failure::Unsupported)
+    ));
+    assert!(matches!(
+        p.prepare(&td(&[(event(), &[SubscribeEvent], "terminal")])),
+        Err(Failure::Unsupported)
+    ));
+    assert!(matches!(
+        ready(p.expose(both("conflict"), Arc::new(BehaviorProbe))),
+        Err(Failure::Conflict)
+    ));
+    assert_eq!(listener.reservations.load(SeqCst), 0);
+    {
+        let mut exposing = std::pin::pin!(p.expose(both("pending"), Arc::new(BehaviorProbe)));
+        assert!(poll(exposing.as_mut()).is_pending());
+        assert_eq!(listener.reservations.load(SeqCst), 2);
+    }
+    assert_eq!(listener.reservations.load(SeqCst), 0);
+}
+
+#[test]
+fn reject_wrong_control_before_handler_and_pass_current_peer() {
+    let listener = Arc::new(Listener::default());
+    let svc = Builder::new(vec![])
+        .server(Publisher(listener.clone()))
+        .build();
+    let td = td(&[
+        (action(), &[], "invoke"),
+        (action(), &[QueryAction], "query"),
+        (action(), &[CancelAction], "cancel"),
+    ]);
+    let _exposed = ready(svc.producer().unwrap().expose(td, Arc::new(BehaviorProbe))).unwrap();
+    let route = |op| {
+        listener
+            .captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.path().key().op == op)
+            .unwrap()
+            .clone()
+    };
+    for op in [QueryAction, CancelAction] {
+        let outcome = ready(route(op).dispatch(
+            peer(),
+            Incoming::Cancel(listener.clone()),
+            options(),
+            Box::new(Return),
+        ));
+        if op == QueryAction {
+            assert!(matches!(
+                outcome,
+                Err(DispatchError::Rejected(Failure::InvalidData))
+            ));
+            assert_eq!(listener.handler_calls.load(SeqCst), 0);
+        } else {
+            assert!(matches!(
+                outcome,
+                Err(DispatchError::Handler(Failure::Denied))
+            ));
+            assert_eq!(listener.handler_calls.load(SeqCst), 1);
+        }
+    }
+}
+
+#[test]
+fn withdrawal_during_handler_withholds_reply_without_retargeting() {
+    let listener = Arc::new(Listener::default());
+    let svc = Builder::new(vec![])
+        .server(Publisher(listener.clone()))
+        .build();
+    let p = svc.producer().unwrap();
+    let prepared = p.prepare(&td(&[(action(), &[], "invoke")])).unwrap();
+    let mount = || ready(p.expose_prepared(&prepared, Arc::new(BehaviorProbe))).unwrap();
+    let a = mount();
+    let original = listener.captured.lock().unwrap()[0].clone();
+    let mut dispatch = std::pin::pin!(original.dispatch(
+        peer(),
+        Incoming::Start(Request::Invoke {
+            action: "x".into(),
+            input: None
+        }),
+        options(),
+        Box::new(Return)
+    ));
+    assert!(poll(dispatch.as_mut()).is_pending());
+    a.withdraw();
+    let _replacement = mount();
+    assert!(original.origin() != listener.captured.lock().unwrap()[1].origin());
+    assert!(matches!(
+        ready(dispatch),
+        Err(DispatchError::Withheld {
+            cause: Failure::Retired,
+            ..
+        })
+    ));
+}
+
+struct Board;
+impl provisioning::Translator for Board {
+    type Code = Operation;
+    fn translate(&self, input: provisioning::Input<'_>) -> Result<Option<Operation>> {
+        Ok((input.form.href() != "unsupported").then_some(input.key.op))
+    }
+    fn continues(&self, op: &Operation) -> bool {
+        op.subscription()
+    }
+    fn connects(&self, start: &Operation, control: &Operation) -> bool {
+        start.controls().contains(control)
+    }
+}
+
+#[test]
+fn provisioning_counts_declined_alternatives_and_default_controls() {
+    let td = td(&[(event(), &[], "unsupported"), (event(), &[], "events")]);
+    let code = provisioning::generate(&td, Role::Consumer, &Board).unwrap();
+    assert_eq!(code.image().declarations.len(), 4);
+    assert_eq!(code.image().routes.len(), 2);
+    assert!(matches!(
+        provisioning::generate(&td, Role::Producer, &Board),
+        Err(Failure::Unsupported)
+    ));
+    let mut image = code.image();
+    image.routes = &image.routes[..1];
+    assert!(
+        image
+            .qualify(Role::Consumer, |_| true, |_, _| true)
+            .is_err()
+    );
+}
+
+#[test]
+fn settlement_after_revoke_cannot_restart_stop() {
+    let service = consumer_service();
+    let mut thing = service
+        .consumer()
+        .unwrap()
+        .consume(td(&[(event(), &[], "e")]))
+        .unwrap();
+    let mut receiver = events(&thing);
+    {
+        let mut stop = std::pin::pin!(receiver.stop(None, options()));
+        assert!(poll(stop.as_mut()).is_pending());
+    }
+    thing.revoke();
+    assert_eq!(
+        ready(receiver.stop(None, options())).err().unwrap().cause,
+        Failure::Retired
+    );
+    assert_eq!(ready(receiver.settle()).unwrap(), Termination::Confirmed);
+    assert_eq!(ready(receiver.settle()).unwrap(), Termination::Confirmed);
+}
+
+struct Partial;
+impl data::Body for Partial {
+    fn read<'a>(&'a mut self, into: &'a mut [u8]) -> BoxFuture<'a, Result<data::Chunk>> {
+        Box::pin(async move {
+            into[0] = 7;
+            yield_once().await;
+            Ok(data::Chunk::Bytes(1))
+        })
+    }
+}
+#[test]
+fn interrupted_buffer_write_leaves_provisional_data_and_response_evidence() {
+    let service = consumer_service();
+    let thing = service
+        .consumer()
+        .unwrap()
+        .consume(td(&[(property(), &[ReadProperty], "read")]))
+        .unwrap();
+    let mut stream = ready(thing.open("x".into(), options())).unwrap();
+    let mut bytes = [0; 4];
+    {
+        let mut read = std::pin::pin!(stream.read(&mut bytes));
+        assert!(poll(read.as_mut()).is_pending());
+    }
+    assert_eq!(bytes[0], 7);
+    assert_eq!(
+        stream.validation(),
+        data::Validation::Failed(Failure::Cancelled)
+    );
+    let error = ready(stream.read(&mut bytes)).err().unwrap();
+    assert_eq!(error.response.unwrap().form().href(), "read");
+}
+
+struct ManagedProbe(Arc<AtomicUsize>);
+impl runtime::Managed for ManagedProbe {
+    fn start(&mut self, b: Builder) -> BoxFuture<'_, Result<Builder>> {
+        Box::pin(async move {
+            yield_once().await;
+            Ok(b)
+        })
+    }
+    fn close(&self) {
+        assert_eq!(self.0.fetch_add(1, SeqCst), 0);
+    }
+    fn join(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, SeqCst) == 1 {
+                yield_once().await;
+            }
+            Ok(())
+        })
+    }
+}
+#[test]
+fn interrupted_start_and_interrupted_rollback_keep_one_cleanup_owner() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut startup = Builder::new(vec![]).supervise(vec![Box::new(ManagedProbe(count.clone()))]);
+    {
+        let mut start = std::pin::pin!(startup.start());
+        assert!(poll(start.as_mut()).is_pending());
+    }
+    {
+        let mut rollback = std::pin::pin!(startup.rollback());
+        assert!(poll(rollback.as_mut()).is_pending());
+    }
+    ready(startup.rollback()).unwrap();
+    drop(startup);
+    assert_eq!(count.load(SeqCst), 3);
+}
+
+#[test]
+fn completing_a_partial_form_preserves_alternatives_and_scope() {
+    fn array(addr: &str) -> Value {
+        Value::Array(vec![Value::Object(Map::from([(
+            "href".into(),
+            text(addr),
+        )]))])
+    }
+    let partial = Value::Object(Map::from([("profile:topic".into(), text("a"))]));
+    let named = |forms| {
+        Value::Object(Map::from([(
+            "x".into(),
+            Value::Object(Map::from([("forms".into(), forms)])),
+        )]))
+    };
+    let mut draft = Draft {
+        root: Map::from([
+            ("forms".into(), array("root")),
+            ("properties".into(), named(Value::Array(vec![partial]))),
+            ("events".into(), named(array("event"))),
+        ]),
+        inherited: None,
+    };
+    let forms = draft.forms_mut(property()).unwrap();
+    let Value::Object(first) = &mut forms[0] else {
+        panic!()
+    };
+    first.insert("href".into(), text("property"));
+    forms.push(Value::Object(Map::from([(
+        "href".into(),
+        text("alternative"),
+    )])));
+    assert!(first_term(&forms[0], "profile:topic") == &text("a"));
+    assert!(first_term(&draft.forms_mut(Scope::Thing).unwrap()[0], "href") == &text("root"));
+    assert!(first_term(&draft.forms_mut(event()).unwrap()[0], "href") == &text("event"));
+    assert!(draft.forms_mut(action()).is_err());
+    fn first_term<'a>(v: &'a Value, name: &str) -> &'a Value {
+        let Value::Object(o) = v else { panic!() };
+        &o[name]
+    }
+}
+
+#[test]
+fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
+    use crate::{Outcome, provisioned as device};
+    struct Work;
+    impl device::Exchange for Work {
+        fn poll(&mut self, _: &mut Context<'_>) -> Poll<Outcome<device::Update>> {
+            Poll::Ready(Ok(device::Update::Notification {
+                member: 0,
+                bytes: 0,
+                reply_available: true,
+            }))
+        }
+        fn output(&self) -> &[u8] {
+            &[]
+        }
+        fn respond(&mut self, _: &[u8]) -> Outcome<()> {
+            Ok(())
+        }
+    }
+    struct Client;
+    impl device::Client for Client {
+        type Code = Operation;
+        type Peer = ();
+        type Work<'a> = Work;
+        fn supports(&self, _: &(), _: &device::Route<'_, Operation>) -> bool {
+            true
+        }
+        fn connects(&self, _: &(), _: &Operation, _: &Operation) -> bool {
+            true
+        }
+        fn control(&self, _: &mut Work, _: &Operation, _: &[u8]) -> Outcome<()> {
+            Ok(())
+        }
+        fn start<'a>(
+            &'a self,
+            _: &'a (),
+            _: &'a Operation,
+            _: device::Buffers<'a>,
+        ) -> Outcome<Self::Work<'a>> {
+            Ok(Work)
+        }
+    }
+    let td = td(&[
+        (property(), &[ObserveProperty], "obs"),
+        (event(), &[SubscribeEvent], "event"),
+    ]);
+    let compiled = provisioning::generate(&td, Role::Consumer, &Board).unwrap();
+    let instance = device::Instance::provision(compiled.image(), &Client, ()).unwrap();
+    for op in [ObserveProperty, SubscribeEvent] {
+        let buffers = device::Buffers {
+            input: &[],
+            output: &mut [],
+            scratch: &mut [],
+        };
+        let mut pending = device::Interaction::begin(&instance, Some("x"), op, buffers).unwrap();
+        let update = pending.poll(&mut Context::from_waker(Waker::noop()));
+        if op == ObserveProperty {
+            assert!(matches!(update, Poll::Ready(Err(_))));
+        } else {
+            assert!(matches!(update, Poll::Ready(Ok(_))));
+            pending.respond(&[]).unwrap();
+        }
+        assert!(pending.respond(&[]).is_err());
+    }
+}

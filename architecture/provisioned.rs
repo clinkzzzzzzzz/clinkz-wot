@@ -1,7 +1,7 @@
 //! A statically composed deployment. Provisioning projects the same admitted
 //! operations into flash or caller storage. No TD parser or heap on this path.
 use crate::{
-    ActionState, Error, Failure, FormOp, Operation, Outcome, ResponseId, Role, Termination, linked,
+    ActionState, Coordinate, Error, Failure, FormOp, Operation, Outcome, Role, Termination, linked,
 };
 use core::task::{Context, Poll};
 
@@ -32,6 +32,9 @@ impl<C> Image<'_, C> {
         let declared = self.declarations.iter().copied();
         let routes = self.routes;
         for operation in declared.clone() {
+            if (operation.op.target() == crate::Target::Thing) != operation.name.is_none() {
+                return Err(Failure::InvalidDescription);
+            }
             if !routes
                 .iter()
                 .any(|r| r.declaration.covers(&operation, role))
@@ -40,7 +43,12 @@ impl<C> Image<'_, C> {
             }
         }
         for (i, route) in routes.iter().enumerate() {
-            if !declared.clone().any(|op| op == route.declaration) || !supports(route) {
+            let op = route.declaration.op;
+            if (op.subscription() && !route.continues)
+                || (route.continues && !op.subscription() && op != Operation::InvokeAction)
+                || !declared.clone().any(|op| op == route.declaration)
+                || !supports(route)
+            {
                 return Err(Failure::Unsupported);
             }
             // Provision exactly one selected Consumer route per operation.
@@ -105,21 +113,21 @@ pub struct Buffers<'a> {
 pub enum Update {
     Reply {
         bytes: usize,
-        response: ResponseId,
+        response: Coordinate,
     },
     Stopped {
         state: Termination,
-        response: Option<ResponseId>,
+        response: Option<Coordinate>,
     },
     Action {
-        response: ResponseId,
+        response: Coordinate,
         state: ActionState,
         bytes: usize,
     },
     Notification {
         member: usize, // image member index
         bytes: usize,
-        reply_required: bool,
+        reply_available: bool,
     },
 }
 
@@ -159,6 +167,7 @@ pub struct Interaction<'a, B: Client + 'a> {
     instance: &'a Instance<'a, B>,
     original: &'a Route<'a, B::Code>,
     work: B::Work<'a>,
+    reply_available: bool,
 }
 
 impl<'a, B: Client> Interaction<'a, B> {
@@ -179,11 +188,32 @@ impl<'a, B: Client> Interaction<'a, B> {
             instance,
             original,
             work,
+            reply_available: false,
         })
     }
 
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Update>> {
-        self.work.poll(cx)
+        // One borrowed occurrence at a time. A new poll abandons any unused
+        // reply. Work retains the original native token and checks expiry.
+        self.reply_available = false;
+        let next = core::task::ready!(self.work.poll(cx))?;
+        if let Update::Notification {
+            reply_available, ..
+        } = &next
+        {
+            let op = self.original.declaration.op;
+            if !op.subscription()
+                || (*reply_available
+                    && !matches!(
+                        op,
+                        Operation::SubscribeEvent | Operation::SubscribeAllEvents
+                    ))
+            {
+                return Poll::Ready(Err(Error::accepted(Failure::InvalidData)));
+            }
+            self.reply_available = *reply_available;
+        }
+        Poll::Ready(Ok(next))
     }
 
     pub fn output(&self) -> &[u8] {
@@ -204,6 +234,9 @@ impl<'a, B: Client> Interaction<'a, B> {
     }
 
     pub fn respond(&mut self, data: &[u8]) -> Outcome<()> {
+        if !core::mem::take(&mut self.reply_available) {
+            return Err(Error::before(Failure::Unsupported));
+        }
         self.work.respond(data)
     }
 }
@@ -218,6 +251,8 @@ pub struct Inbound<P, R, T> {
     pub reply: R,
 }
 
+pub type InboundPoll<P, R, T> = Poll<Result<Inbound<P, R, T>, Failure>>;
+
 pub trait Server {
     type Code;
     type Peer;
@@ -228,18 +263,19 @@ pub trait Server {
     /// Own all route reservations or roll back on failure. Drop withdraws.
     fn mount(&mut self, routes: &[Route<'_, Self::Code>]) -> Result<(), Failure>;
 
-    /// Authenticate, authorize, resolve any original continuation and validate
-    /// the input under this exposure before yielding the request.
+    /// Authenticate as required, enforce protocol access, resolve the original
+    /// continuation and validate input. Behavior gets the current peer for
+    /// business decisions, including on controls.
     fn poll_request(
         &mut self,
         cx: &mut Context<'_>,
         storage: &mut [u8],
-    ) -> Poll<Result<Inbound<Self::Peer, Self::Reply, Self::Continuation>, Failure>>;
+    ) -> InboundPoll<Self::Peer, Self::Reply, Self::Continuation>;
     fn reply(
         &mut self,
         original: Self::Reply,
         code: &Self::Code,
-        response: ResponseId,
+        response: Coordinate,
         value: &[u8],
     ) -> Outcome<()>;
     fn publish(&mut self, code: &Self::Code, member: &str, value: &[u8]) -> Outcome<()>;
@@ -260,13 +296,14 @@ pub trait Behavior<P, T> {
         work: &mut Self::Work,
         cx: &mut Context<'_>,
         output: &mut [u8],
-    ) -> Poll<Result<(ResponseId, usize), Failure>>;
+    ) -> Poll<Result<(Coordinate, usize), Failure>>;
 }
 
 pub enum IngressError {
     Rejected(Failure),
     Handler(Failure),
-    Delivery { selected: ResponseId, error: Error },
+    InvalidReply { selected: Coordinate },
+    Delivery { selected: Coordinate, error: Error },
 }
 
 // Slots belong to exactly one exposure. On withdrawal Rust drops work
@@ -320,15 +357,20 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
             .ok_or(IngressError::Rejected(Failure::Capacity))?;
         let request = core::task::ready!(self.server.poll_request(cx, input))
             .map_err(IngressError::Rejected)?;
-        let operation = self.routes[request.route].declaration;
+        let operation = self
+            .routes
+            .get(request.route)
+            .ok_or(IngressError::Rejected(Failure::InvalidData))?
+            .declaration;
+        if operation.op.is_control() != request.continuation.is_some() {
+            return Poll::Ready(Err(IngressError::Rejected(Failure::InvalidData)));
+        }
+        let body = input
+            .get(..request.len)
+            .ok_or(IngressError::Rejected(Failure::InvalidData))?;
         let work = self
             .application
-            .begin(
-                request.peer,
-                request.continuation,
-                operation,
-                &input[..request.len],
-            )
+            .begin(request.peer, request.continuation, operation, body)
             .map_err(IngressError::Handler)?;
         *slot = Some(Pending {
             route: request.route,
@@ -349,6 +391,9 @@ impl<'a, S: Server, A: Behavior<S::Peer, S::Continuation>, const N: usize> Expos
             if let Poll::Ready(result) = self.application.poll(&mut request.work, cx, output) {
                 let done = slot.take().unwrap();
                 let (selected, len) = result.map_err(IngressError::Handler)?;
+                if selected.form != self.routes[done.route].declaration.form || len > output.len() {
+                    return Poll::Ready(Err(IngressError::InvalidReply { selected }));
+                }
                 return Poll::Ready(
                     self.server
                         .reply(

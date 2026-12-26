@@ -1,35 +1,59 @@
 use super::*;
 
-/// Only a configured profile can interpret a returned status URI and link
-/// other Forms to it. A plain HTTP SDK knows nothing about a job service.
+/// An explicit profile relates the original returned job URI to all proposed
+/// controls. It must qualify the tuple under the same service association.
 pub trait ActionProfile: Send + Sync {
-    fn accepts(&self, target: &TargetConfig, start: &PreparedForm) -> bool;
-    fn supports(&self, target: &TargetConfig, start: &PreparedForm, control: &PreparedForm)
-    -> bool;
-    fn retain(self: Arc<Self>, uri: Name, principal: Name) -> Box<dyn ActionControl>;
+    fn supports(&self, family: &Family<'_>, account: &Name) -> Result<bool>;
+    fn retain(self: Arc<Self>, uri: Name, account: Name) -> Box<dyn ActionControl>;
 }
 
-pub struct Http<Pool> {
-    pub pool: Arc<Pool>,
-    pub principal: Name,
+pub struct Http<P> {
+    pub pool: Arc<P>,
     pub actions: Option<Arc<dyn ActionProfile>>,
 }
 
-struct HttpMethod<P> {
-    client: Arc<Http<P>>,
-    method: Name,
-    asynchronous: bool,
+/// The configured pool owns account selection and credential custody.
+/// Qualification includes the Form's complete security expression, scopes,
+/// protected slots, audience, representations, operation and fixed variables.
+/// None means unsupported. Never downgrade a denial to a different mechanism.
+pub trait Pool: Send + Sync {
+    fn qualify(&self, family: &Family<'_>, method: &str) -> Result<Option<Arc<dyn HttpService>>>;
+}
+
+/// A bound service can retain shared compiled templates or a native client.
+/// Expand against this individual, apply protected values privately, and
+/// enforce the actual destination and deadline again on redirects and retries.
+pub trait HttpService: Send + Sync {
+    fn account(&self) -> &Name;
+    fn exchange<'a>(
+        &'a self,
+        call: &'a Exchange,
+        request: &'a Request,
+        body: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Outcome<HttpReply>>;
+}
+
+pub struct HttpReply {
+    pub accepted: bool,
+    pub status_resource: Option<Name>, // resolved against actual response URI
+    pub alternative: Option<usize>,    // classified before collecting the body
+    pub body: Result<Option<Vec<u8>>>,
+}
+
+struct HttpMethod {
+    service: Arc<dyn HttpService>,
+    actions: Option<Arc<dyn ActionProfile>>,
 }
 
 fn uses_codecs(path: &PreparedForm) -> bool {
     use Operation::*;
     path.has_codecs(
         matches!(
-            path.key.op,
+            path.key().op,
             WriteProperty | WriteAllProperties | WriteMultipleProperties | InvokeAction
         ),
         !matches!(
-            path.key.op,
+            path.key().op,
             WriteProperty | WriteAllProperties | WriteMultipleProperties
         ),
     )
@@ -48,92 +72,66 @@ fn default_method(op: Operation) -> Option<Name> {
     )
 }
 
-fn method(instance: &TargetConfig, path: &PreparedForm, default: &Name) -> Result<Name> {
-    match instance
-        .td
-        .endpoint(&path.form)
-        .terms
-        .get("http://www.w3.org/2011/http#methodName")
-    {
-        Some(Value::Text(name)) => Ok(name.clone()),
-        None => Ok(default.clone()),
+fn method(path: &PreparedForm) -> Result<Option<Name>> {
+    let f = path.form();
+    if f.subprotocol.is_some() || !uses_codecs(path) || !matches!(f.scheme(), "http" | "https") {
+        return Ok(None);
+    }
+    let Some(default) = default_method(path.key().op) else {
+        return Ok(None);
+    };
+    match f.expanded().get("http://www.w3.org/2011/http#methodName") {
+        Some(Value::Text(name)) if f.operations.len() == 1 => Ok(Some(name.clone())),
+        None => Ok(Some(default)),
         _ => Err(Failure::InvalidDescription),
     }
 }
 
-impl<P: Send + Sync + 'static> ClientBinding for Http<P> {
-    fn bind(
-        self: Arc<Self>,
-        target: &TargetConfig,
-        path: &PreparedForm,
-    ) -> Result<Option<Arc<dyn ClientMethod>>> {
-        if path.form.subprotocol.is_some()
-            || !uses_codecs(path)
-            || !matches!(scheme(target, path), Some("http" | "https"))
-        {
-            return Ok(None);
-        }
-        let Some(default) = default_method(path.key.op) else {
+fn may_continue(path: &PreparedForm) -> bool {
+    path.key().op == Operation::InvokeAction
+        && !matches!(
+            path.form().affordance().map(|a| &a.kind),
+            Some(description::AffordanceKind::Action {
+                synchronous: Some(true),
+                ..
+            })
+        )
+}
+
+impl<P: Pool + 'static> ClientBinding for Http<P> {
+    fn qualify(self: Arc<Self>, family: Family<'_>) -> Result<Option<Arc<dyn ClientMethod>>> {
+        let Some(method) = method(family.start)? else {
             return Ok(None);
         };
-        let method = method(target, path, &default)?;
-        let asynchronous = path.key.op == Operation::InvokeAction
-            && !matches!(
-                target.td.interface().interaction(&path.key).unwrap().kind,
-                description::AffordanceKind::Action {
-                    synchronous: Some(true),
-                    ..
-                }
-            );
-        if asynchronous
-            && !self
-                .actions
-                .as_ref()
-                .is_some_and(|a| a.accepts(target, path))
-        {
+        let Some(service) = self.pool.qualify(&family, &method)? else {
             return Ok(None);
-        }
-        Ok(Some(Arc::new(HttpMethod {
-            client: self,
-            method,
-            asynchronous,
-        })))
-    }
-}
-
-struct HttpReply {
-    accepted: bool,
-    status_resource: Option<Name>, // resolved against the actual response URI
-    alternative: Option<usize>,    // matched from status, headers and Form terms
-    body: Result<Option<Vec<u8>>>,
-}
-
-impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
-    fn supports_control(
-        &self,
-        target: &TargetConfig,
-        start: &PreparedForm,
-        control: &PreparedForm,
-    ) -> Result<bool> {
-        Ok(self.asynchronous
-            && self
-                .client
-                .actions
-                .as_ref()
-                .is_some_and(|a| a.supports(target, start, control)))
-    }
-
-    fn start(&self, call: Exchange, request: Request) -> BoxFuture<'_, Outcome<Started>> {
-        Box::pin(async move {
-            let peer = Peer {
-                principal: call
-                    .principal()
-                    .cloned()
-                    .unwrap_or_else(|| self.client.principal.clone()),
-                endpoint: call.target().map_err(Error::before)?,
+        };
+        let actions = if may_continue(family.start) {
+            let Some(profile) = &self.actions else {
+                return Ok(None);
             };
-            let repr = &call.path.request;
-            let bytes = match &request {
+            if !profile.supports(&family, service.account())? {
+                return Ok(None);
+            }
+            Some(profile.clone())
+        } else if family.controls.is_empty() {
+            None
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(HttpMethod { service, actions })))
+    }
+}
+
+impl ClientMethod for HttpMethod {
+    fn start<'a>(
+        &'a self,
+        call: Exchange,
+        request: &'a Request,
+    ) -> BoxFuture<'a, Outcome<Started>> {
+        Box::pin(async move {
+            let repr = call.path().request();
+            let bytes = match request {
                 Request::Write(_, v) | Request::Invoke { input: Some(v), .. } => {
                     Some(repr.encode(v))
                 }
@@ -144,30 +142,19 @@ impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
             }
             .transpose()
             .map_err(Error::before)?;
-            let grant = call.authorize(&peer).map_err(Error::before)?;
-            let reply = self.exchange(&call, &peer, grant, &request, bytes).await?;
-            let continuing = self.asynchronous && reply.accepted;
-            let payload = if continuing {
-                data::Payload::Acknowledgement
-            } else {
-                data::Payload::Finished(&request)
-            };
-            let value = call.path.reply(
-                call.description().interface(),
-                payload,
+            call.admit().map_err(Error::before)?;
+            let reply = self.service.exchange(&call, request, bytes).await?;
+            let value = call.path().decode_reply(
                 reply.alternative,
-                reply.body.as_ref().map(|b| b.as_deref()).map_err(|e| *e),
+                reply.body.as_ref().map(|v| v.as_deref()).map_err(|e| *e),
             )?;
-            call.disclose(&peer)
-                .map_err(|cause| value.response.failed(cause))?;
-            if continuing {
-                let uri = reply
-                    .status_resource
-                    .ok_or_else(|| value.response.failed(Failure::InvalidData))?;
-                let profile = self.client.actions.clone().expect("qualified profile");
+            if reply.accepted {
+                let (Some(profile), Some(uri)) = (&self.actions, reply.status_resource) else {
+                    return Err(value.response.failed(Failure::InvalidData));
+                };
                 Ok(Started::Accepted {
                     acknowledgement: value,
-                    control: Some(profile.retain(uri, peer.principal)),
+                    control: Some(profile.clone().retain(uri, self.service.account().clone())),
                 })
             } else {
                 Ok(Started::Finished(value))
@@ -176,20 +163,11 @@ impl<P: Send + Sync + 'static> ClientMethod for HttpMethod<P> {
     }
 }
 
-impl<P> HttpMethod<P> {
-    async fn exchange(
-        &self,
-        call: &Exchange,
-        peer: &Peer,
-        grant: Grant,
-        request: &Request,
-        body: Option<Vec<u8>>,
-    ) -> Outcome<HttpReply> {
-        let (pool, method) = (&self.client.pool, &self.method);
-        todo!(
-            "apply grant and deadline through SDK, classify response before bounded body collection"
-        )
-    }
+/// The listener qualifies the complete served address and security domain.
+/// It authenticates the actual request before dispatch, retains the original
+/// return path and protects the reply. This example serves static URIs only.
+pub trait HttpServer: Send + Sync {
+    fn qualify(&self, path: &PreparedForm, method: &str) -> Result<Option<Name>>;
 }
 
 // Server. A pool and a listener need not be owned by the same adapter.
@@ -223,50 +201,26 @@ impl<R> Listener<R> {
 
 pub struct HttpPublisher<R> {
     pub router: Arc<Listener<R>>,
-    pub origin: Name,
 }
 struct LocalRoute<R> {
     router: Arc<Listener<R>>,
     key: (Name, Name),
 }
 
-impl<R: Send + Sync + 'static> ServerBinding for HttpPublisher<R> {
-    fn bind(
-        self: Arc<Self>,
-        instance: &TargetConfig,
-        path: &PreparedForm,
-    ) -> Result<Option<Arc<dyn ServerMethod>>> {
-        let interface = instance.td.interface();
-        if !uses_codecs(path) {
+impl<R: HttpServer + 'static> ServerBinding for HttpPublisher<R> {
+    fn qualify(self: Arc<Self>, path: &PreparedForm) -> Result<Option<Arc<dyn ServerMethod>>> {
+        if may_continue(path) || !path.form().variables().is_empty() {
             return Ok(None);
         }
-        if path.form.subprotocol.is_some() {
-            return Ok(None);
-        }
-        if path.key.op == Operation::InvokeAction
-            && !matches!(
-                interface.interaction(&path.key).unwrap().kind,
-                description::AffordanceKind::Action {
-                    synchronous: Some(true),
-                    ..
-                }
-            )
-        {
-            return Ok(None);
-        }
-        let Some(default) = default_method(path.key.op) else {
+        let Some(method) = method(path)? else {
             return Ok(None);
         };
-        if !matches!(scheme(instance, path), Some("http" | "https")) {
-            return Ok(None);
-        }
-        let Some(uri) = local_uri(&self.origin, instance, path)? else {
+        let Some(uri) = self.router.sdk.qualify(path, &method)? else {
             return Ok(None);
         };
-        let key = (method(instance, path, &default)?, uri);
         Ok(Some(Arc::new(LocalRoute {
             router: self.router.clone(),
-            key,
+            key: (method, uri),
         })))
     }
 }
@@ -288,10 +242,6 @@ impl<R: Send + Sync + 'static> ServerMethod for LocalRoute<R> {
             }) as Box<dyn Mount>)
         })
     }
-}
-
-fn local_uri(origin: &str, instance: &TargetConfig, path: &PreparedForm) -> Result<Option<Name>> {
-    todo!("resolve a static served URI and require this listener's origin")
 }
 
 struct HttpMount<R> {

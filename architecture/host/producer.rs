@@ -1,16 +1,17 @@
 use super::binding::*;
-use super::preparation::PreparedProducer;
-use super::runtime::{Access, Exchange, Origin, Peer, Preparation, Purpose};
+use super::preparation::{PreparedProducer, Route};
+use super::runtime::{Access, Preparation};
 use super::*;
 
 pub struct Producer {
     pub(crate) preparation: Arc<Preparation>,
-    pub(crate) bindings: Vec<Arc<Compiler<dyn ServerBinding>>>,
+    pub(crate) reusable: bool,
+    pub(crate) bindings: Vec<Arc<dyn ServerBinding>>,
 }
 
 pub trait Behavior: Send + Sync {
     /// Commit to the operation, including declared inputs and responses.
-    fn supports(&self, td: &ThingDescription, path: &PreparedForm) -> bool;
+    fn supports(&self, path: &PreparedForm) -> bool;
     fn handle<'a>(
         &'a self,
         caller: &'a Peer,
@@ -33,13 +34,22 @@ pub enum Handled {
 }
 
 pub trait Job: Send + Sync {
-    fn query<'a>(&'a self, path: &'a PreparedForm) -> BoxFuture<'a, Result<QueryResult>>;
-    fn cancel<'a>(&'a self, path: &'a PreparedForm) -> BoxFuture<'a, Result<Reply>>;
+    fn query<'a>(
+        &'a self,
+        caller: &'a Peer,
+        path: &'a PreparedForm,
+    ) -> BoxFuture<'a, Result<QueryResult>>;
+    fn cancel<'a>(
+        &'a self,
+        caller: &'a Peer,
+        path: &'a PreparedForm,
+    ) -> BoxFuture<'a, Result<Reply>>;
 }
 
 pub trait Interest: Send + Sync {
     fn stop<'a>(
         &'a self,
+        caller: &'a Peer,
         path: &'a PreparedForm,
         input: Option<Value>,
     ) -> BoxFuture<'a, Result<Reply>>;
@@ -87,11 +97,15 @@ pub enum DispatchError {
 
 pub struct Ingress {
     owner: Arc<Access>,
-    pub path: Arc<PreparedForm>,
+    path: Arc<PreparedForm>,
+    continues: bool,
     behavior: Arc<dyn Behavior>,
 }
 
 impl Ingress {
+    pub fn path(&self) -> &PreparedForm {
+        &self.path
+    }
     pub fn check_admission(&self) -> Result<()> {
         self.owner.check()
     }
@@ -113,16 +127,16 @@ impl Ingress {
         use DispatchError::*;
         use data::Payload;
         let call = Exchange::new(&self.owner, self.path.clone(), options).map_err(Rejected)?;
-        let td = self.description().interface();
+        let td = self.description().structure();
         let path = &self.path;
         match &request {
-            Incoming::Start(r) => path.validate_request(td, r).map_err(Rejected)?,
-            Incoming::Stop(_, input) => path.validate_stop(td, input.as_ref()).map_err(Rejected)?,
-            _ => (), // binding has resolved query/cancel for this path and peer
+            Incoming::Start(r) => path.validate_request(r).map_err(Rejected)?,
+            Incoming::Stop(_, input) => path.validate_stop(input.as_ref()).map_err(Rejected)?,
+            Incoming::Query(_) if path.key.op == Operation::QueryAction => (),
+            Incoming::Cancel(_) if path.key.op == Operation::CancelAction => (),
+            _ => return Err(Rejected(Failure::InvalidData)),
         }
-        self.owner
-            .authorize(Purpose::Handle, path, &peer)
-            .map_err(Rejected)?;
+        call.admit().map_err(Rejected)?;
         let answer = match &request {
             Incoming::Start(r) => Answer::Start(
                 self.behavior
@@ -130,11 +144,16 @@ impl Ingress {
                     .await
                     .map_err(Handler)?,
             ),
-            Incoming::Query(job) => Answer::Status(job.query(path).await.map_err(Handler)?),
-            Incoming::Cancel(job) => Answer::Control(job.cancel(path).await.map_err(Handler)?),
-            Incoming::Stop(interest, input) => {
-                Answer::Control(interest.stop(path, input.clone()).await.map_err(Handler)?)
+            Incoming::Query(job) => Answer::Status(job.query(&peer, path).await.map_err(Handler)?),
+            Incoming::Cancel(job) => {
+                Answer::Control(job.cancel(&peer, path).await.map_err(Handler)?)
             }
+            Incoming::Stop(interest, input) => Answer::Control(
+                interest
+                    .stop(&peer, path, input.clone())
+                    .await
+                    .map_err(Handler)?,
+            ),
         };
         let (payload, result) = match (&request, &answer) {
             (Incoming::Start(r), Answer::Start(Handled::Finished(v))) => (Payload::Finished(r), v),
@@ -153,12 +172,43 @@ impl Ingress {
             (_, Answer::Control(v)) => (Payload::Control, v),
             _ => unreachable!("a start response belongs to its start request"),
         };
-        let selected = result.response;
-        path.validate_reply(td, payload, result)
-            .map_err(|cause| InvalidReply { selected, cause })?;
-        self.owner
-            .authorize(Purpose::Disclose, path, &peer)
-            .map_err(|cause| Withheld { selected, cause })?;
+        let selected = result.response.clone();
+        let negative = matches!(selected.branch(), Branch::Additional { success: false, .. });
+        let subscription = path.key.op.subscription();
+        let valid = match &answer {
+            Answer::Start(Handled::Accepted { job, .. }) => {
+                self.continues
+                    && !negative
+                    && path.key.op == Operation::InvokeAction
+                    && (job.is_some()
+                        || !path
+                            .key
+                            .op
+                            .controls()
+                            .iter()
+                            .any(|&op| td.operations.contains_key(&path.key.related(op))))
+            }
+            Answer::Start(Handled::Subscribed { .. }) => {
+                self.continues && !negative && subscription
+            }
+            Answer::Start(Handled::Finished(_)) => !subscription || negative,
+            _ => true,
+        };
+        if !valid {
+            return Err(InvalidReply {
+                selected,
+                cause: Failure::InvalidData,
+            });
+        }
+        path.validate_reply(payload, result)
+            .map_err(|cause| InvalidReply {
+                selected: selected.clone(),
+                cause,
+            })?;
+        self.owner.check().map_err(|cause| Withheld {
+            selected: selected.clone(),
+            cause,
+        })?;
         reply
             .deliver(self.origin(), answer)
             .await
@@ -175,12 +225,21 @@ pub trait Responses: Send + Sync {
 #[derive(Clone)]
 pub struct Publication {
     owner: Arc<Access>,
-    pub path: Arc<PreparedForm>,
-    pub occurrence: Arc<Occurrence>,
+    path: Arc<PreparedForm>,
+    occurrence: Arc<Occurrence>,
     responses: Option<Arc<dyn Responses>>,
 }
 
 impl Publication {
+    pub fn path(&self) -> &PreparedForm {
+        &self.path
+    }
+    pub fn occurrence(&self) -> &Occurrence {
+        &self.occurrence
+    }
+    pub fn origin(&self) -> Origin {
+        self.owner.origin()
+    }
     /// The binding calls this for each known response or delivery failure.
     /// There may be no way to enumerate missing responses.
     pub fn received(&self, peer: &Peer, response: Outcome<Value>) {
@@ -188,28 +247,23 @@ impl Publication {
             return;
         };
         let checked = response.and_then(|value| {
-            let td = self.owner.description().interface();
-            let Some(description::AffordanceKind::Event {
-                data_response: Some(schema),
-                ..
-            }) = td.events.get(&self.occurrence.member).map(|a| &a.kind)
-            else {
-                return Err(Error::accepted(Failure::Unsupported));
-            };
+            let schema = self
+                .path
+                .event_response(&self.occurrence.member)
+                .map_err(Error::accepted)?;
             schema
                 .check(data::Direction::ToThing, &value)
                 .map_err(Error::accepted)?;
-            self.owner
-                .authorize(Purpose::Disclose, &self.path, peer)
-                .map_err(Error::accepted)?;
+            self.owner.check().map_err(Error::accepted)?;
             Ok(value)
         });
         sink.received(peer, checked);
     }
 
-    pub fn authorize(&self, destination: &Peer) -> Result<super::runtime::Grant> {
-        self.owner
-            .authorize(Purpose::Disclose, &self.path, destination)
+    /// Check immediately before committing each new local delivery. The
+    /// publisher owns enforcement for its actual audience and any later retry.
+    pub fn admit(&self) -> Result<()> {
+        self.owner.check()
     }
 }
 
@@ -224,33 +278,46 @@ impl Producer {
         td: ThingDescription,
         behavior: Arc<dyn Behavior>,
     ) -> Result<ExposedThing> {
-        self.prepare(&td)?.expose(td, behavior).await
+        let selected = self.prepare(&td)?;
+        self.install(selected.target, selected.routes, behavior)
+            .await
     }
-}
-
-impl PreparedProducer {
-    pub async fn expose(
+    pub async fn expose_prepared(
         &self,
-        instance: impl Into<TargetConfig>,
+        prepared: &PreparedProducer,
         behavior: Arc<dyn Behavior>,
     ) -> Result<ExposedThing> {
-        let mut instance = instance.into();
-        let routes = self.select(&mut instance)?;
-        if routes
-            .iter()
-            .any(|r| !behavior.supports(&instance.td, &r.path))
-        {
+        self.preparation.accepts(&prepared.scope)?;
+        let routes = if self.reusable {
+            prepared.routes.clone()
+        } else {
+            self.select(&prepared.target.td)?
+        };
+        self.install(prepared.target.clone(), routes, behavior)
+            .await
+    }
+
+    async fn install(
+        &self,
+        target: Arc<Fixed>,
+        routes: Arc<[Route]>,
+        behavior: Arc<dyn Behavior>,
+    ) -> Result<ExposedThing> {
+        let scope = &self.preparation.scope;
+        let owner = scope.stage(target)?;
+        if routes.iter().any(|r| !behavior.supports(&r.path)) {
             return Err(Failure::Unsupported);
         }
-        let owner = self.deployment.attach(instance)?;
         let mut mounts = Vec::with_capacity(routes.len());
-        for route in routes {
+        for route in routes.iter() {
+            scope.check()?;
             let ingress = Ingress {
+                continues: route.server.continues(),
                 owner: owner.clone(),
                 path: route.path.clone(),
                 behavior: behavior.clone(),
             };
-            mounts.push((route.path, route.server.mount(ingress).await?));
+            mounts.push((route.path.clone(), route.server.mount(ingress).await?));
         }
         // Before activation, dispatch refuses every route. Early return drops
         // the provisional mounts without touching any previously exposed Thing.
@@ -260,7 +327,7 @@ impl PreparedProducer {
 }
 
 pub struct Receipt {
-    pub form: usize,
+    pub path: Arc<PreparedForm>,
     pub queued: Outcome<()>,
 }
 
@@ -298,14 +365,14 @@ impl ExposedThing {
         self.owner.check()?;
         self.owner
             .description()
-            .interface()
+            .structure()
             .check_occurrence(event, &occurrence)?;
         let occurrence = Arc::new(occurrence);
         let mut receipts = vec![];
         for (path, mount) in &self.mounts {
             if path.declaration().delivers(&occurrence.member, event) {
                 receipts.push(Receipt {
-                    form: path.form.index,
+                    path: path.clone(),
                     queued: mount.publish(Publication {
                         owner: self.owner.clone(),
                         path: path.clone(),

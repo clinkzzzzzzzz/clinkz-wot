@@ -72,6 +72,14 @@ impl Operation {
         }
     }
 
+    pub fn subscription(self) -> bool {
+        use Operation::*;
+        matches!(
+            self,
+            ObserveProperty | ObserveAllProperties | SubscribeEvent | SubscribeAllEvents
+        )
+    }
+
     pub fn is_control(self) -> bool {
         self.primary() != self
     }
@@ -156,19 +164,19 @@ pub enum Branch {
 
 /// Coordinates within the original TD. An additional index is Form-local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResponseId {
+pub struct Coordinate {
     pub form: usize,
     pub branch: Branch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Error {
+pub struct Error<I = Coordinate> {
     pub cause: Failure,
     pub dispatch: Dispatch,
-    pub response: Option<ResponseId>,
+    pub response: Option<I>,
 }
 
-impl Error {
+impl<I> Error<I> {
     pub fn before(cause: Failure) -> Self {
         Self {
             cause,
@@ -194,7 +202,7 @@ impl Error {
     }
 }
 
-impl ResponseId {
+impl Coordinate {
     pub fn failed(self, cause: Failure) -> Error {
         Error {
             response: Some(self),

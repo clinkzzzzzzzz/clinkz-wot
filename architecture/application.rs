@@ -4,29 +4,28 @@ use adapters::{Broker, Http, HttpPublisher};
 use std::sync::Arc;
 use wot::host::{
     Behavior, BoxFuture, Branch, Builder, ConsumedThing, Consumer, Error, ExposedThing, Key, Map,
-    Name, Options, Outcome, Processor, Producer, Reply, Request, Result, Servient,
-    ThingDescription, ThingModel, Value,
+    Name, Options, Outcome, Peer, Processor, Producer, Reply, Request, Result, Revoker, Scope,
+    Servient, ThingDescription, ThingModel, Value,
     binding::{Codec, PreparedForm},
     consumer::Response,
-    description::{Discovery, Endpoint, InstanceSpec, Metadata},
+    description::{Choices, Discovery, Draft},
     preparation::PreparedConsumer,
     producer::Handled,
-    runtime::{Peer, Revoker, Security},
 };
 use wot::{Failure, Operation};
 
 #[path = "application/jobs.rs"]
 pub mod jobs;
 
-pub fn configure(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Builder {
-    Builder::new(security, codecs)
+pub fn configure(codecs: Vec<Arc<dyn Codec>>) -> Builder {
+    Builder::new(codecs)
 }
 
-pub fn client_only<P: Send + Sync + 'static>(config: Builder, client: Http<P>) -> Servient {
+pub fn client_only<P: adapters::Pool + 'static>(config: Builder, client: Http<P>) -> Servient {
     config.client(client).build()
 }
 
-pub fn server_only<R: Send + Sync + 'static>(
+pub fn server_only<R: adapters::HttpServer + 'static>(
     config: Builder,
     server: HttpPublisher<R>,
 ) -> Servient {
@@ -39,23 +38,21 @@ pub fn combined<P, R, S>(
     config: Builder,
     pool: Arc<P>,
     session: Arc<S>,
-    principal: Name,
     server: HttpPublisher<R>,
     profile: Arc<jobs::JobProfile>,
 ) -> Servient
 where
-    P: Send + Sync + 'static,
-    R: Send + Sync + 'static,
+    P: adapters::Pool + 'static,
+    R: adapters::HttpServer + 'static,
     S: adapters::Session + 'static,
 {
     let http = Http {
         pool,
-        principal: principal.clone(),
         actions: Some(profile),
     };
     config
         .client(http)
-        .client(Broker { session, principal })
+        .client(Broker { session })
         .server(server)
         .build()
 }
@@ -82,7 +79,7 @@ pub async fn use_thing(
         .write(level.clone(), Value::Number("42".into()), options())
         .await?;
     if matches!(
-        ack.response.branch,
+        ack.response.branch(),
         Branch::Additional { success: false, .. }
     ) {
         return Ok((ack, None));
@@ -106,7 +103,7 @@ pub async fn read_selected(
 /// The owner can retain the weak revoker while handing the result to another
 /// task. The same pattern works for a subscription. The original handle ends here.
 pub async fn hand_off(
-    thing: ConsumedThing,
+    mut thing: ConsumedThing,
     request: Request,
     options: Options,
 ) -> Outcome<(Revoker, Response)> {
@@ -172,37 +169,53 @@ pub async fn receive_one(
     Ok((notification, subscription.stop(None, options).await))
 }
 
-/// An inventory can keep compact device records and attach a live target
-/// only while the application needs one. No per-device compilation cache.
-pub struct Fleet {
+/// Repeated, independently revocable uses of one parameterized TD. Vary the
+/// meter in Options for ordinary per-call use. Fix it for a dedicated target.
+pub struct Fleet<'a> {
+    consumer: &'a Consumer,
     prototype: ThingDescription,
-    compiled: PreparedConsumer,
+    prepared: PreparedConsumer,
 }
 
-impl Fleet {
-    pub fn new(consumer: &Consumer, prototype: ThingDescription) -> Result<Self> {
+impl<'a> Fleet<'a> {
+    pub fn new(consumer: &'a Consumer, td: ThingDescription) -> Result<Self> {
         Ok(Self {
-            compiled: consumer.prepare(&prototype)?,
-            prototype,
+            consumer,
+            prepared: consumer.prepare(&td)?,
+            prototype: td,
         })
     }
-
-    pub fn open(
+    pub fn open(&self) -> Result<ConsumedThing> {
+        self.consumer.attach(&self.prepared)
+    }
+    pub fn meter(&self, id: Value) -> Result<ConsumedThing> {
+        let mut fixed = self.prototype.fixed();
+        fixed.set(Scope::Thing, "meter".into(), id)?;
+        self.consumer.consume_fixed(fixed)
+    }
+    /// A separate device description gets independent admission and a fresh
+    /// selection. This example assumes relative hrefs under an absolute base.
+    /// Audit absolute links and any other device-specific terms separately.
+    pub fn individual(
         &self,
-        device: Metadata,
-        endpoints: Arc<[Endpoint]>,
-        credentials: Name,
+        processor: &Processor,
+        id: Name,
+        title: Name,
+        base: Name,
     ) -> Result<ConsumedThing> {
-        let td = self.prototype.specialize(device, endpoints)?;
-        let mut instance = wot::host::TargetConfig::from(td);
-        instance.credential_set = Some(credentials);
-        self.compiled.attach(instance)
+        let mut draft = self.prototype.draft();
+        draft.root_mut().insert("id".into(), Value::Text(id));
+        draft.root_mut().insert("title".into(), Value::Text(title));
+        draft.root_mut().insert("base".into(), Value::Text(base));
+        let td = processor.complete(draft, None, Some(&self.prototype))?;
+        self.consumer.consume(td)
     }
 }
 
 /// A gateway can suspend one inbound handler on a separately authorized
 /// outbound request. The publishing binding retains the original reply path.
 pub struct Gateway {
+    pub may_read: fn(&Peer, &str) -> bool,
     pub upstream: Arc<ConsumedThing>,
     pub names: Map<Name>,
     /// Application diagnostic sink. Preserve this leg without disclosing
@@ -211,26 +224,24 @@ pub struct Gateway {
 }
 
 impl Behavior for Gateway {
-    fn supports(&self, _: &ThingDescription, path: &wot::host::binding::PreparedForm) -> bool {
-        let key = &path.key;
-        if !path.form.additional.is_empty() {
+    fn supports(&self, path: &wot::host::binding::PreparedForm) -> bool {
+        let key = path.key();
+        if !path.form().additional.is_empty() {
             return false;
         }
         key.op == Operation::ReadProperty
             && key.name.as_ref().is_some_and(|n| {
                 self.names.get(n).is_some_and(|upstream| {
-                    self.upstream
-                        .description()
-                        .interface()
-                        .operations()
-                        .contains_key(&Key::named(Operation::ReadProperty, upstream.clone()))
+                    self.upstream.description().operations().any(|(key, _)| {
+                        key == &Key::named(Operation::ReadProperty, upstream.clone())
+                    })
                 })
             })
     }
 
     fn handle<'a>(
         &'a self,
-        _caller: &'a Peer,
+        caller: &'a Peer,
         path: &'a PreparedForm,
         request: &'a Request,
         mut options: Options,
@@ -239,32 +250,52 @@ impl Behavior for Gateway {
             let Request::Read(local) = request else {
                 return Err(Failure::Unsupported);
             };
+            if !(self.may_read)(caller, local) {
+                return Err(Failure::Denied);
+            }
             let name = self.names.get(local).ok_or(Failure::Unsupported)?;
             options.variables.clear();
             let upstream = self.upstream.read(name.clone(), options).await;
             (self.observe_upstream)(&upstream);
             let reply = upstream.map_err(|e| e.cause)?;
-            if !matches!(reply.response.branch, Branch::Primary) {
+            if !matches!(reply.response.branch(), Branch::Primary) {
                 return Err(Failure::Unsupported);
             }
             // This gateway only translates primary reads. Ingress validates
             // against the downstream schema and tracks reply delivery separately.
             Ok(Handled::Finished(Reply {
-                response: path.response(None),
+                response: path.response(None)?,
                 value: reply.value,
             }))
         })
     }
 }
 
+/// Complete exactly one expected partial Form. Other applications can append
+/// alternatives to this array or deliberately replace a specific entry.
+pub fn complete_level(draft: &mut Draft, href: Name) -> Result<()> {
+    let forms = draft.forms_mut(Scope::Property("level".into()))?;
+    let [Value::Object(form)] = forms.as_mut_slice() else {
+        return Err(Failure::Conflict);
+    };
+    if form.contains_key("href") {
+        return Err(Failure::Conflict);
+    }
+    form.insert("href".into(), Value::Text(href));
+    Ok(())
+}
+
 pub async fn expose(
     producer: &Producer,
     processor: &Processor,
     model: &ThingModel,
-    spec: InstanceSpec,
+    choices: Choices,
+    complete: impl FnOnce(&mut Draft) -> Result<()>,
     app: Arc<dyn Behavior>,
 ) -> Result<ExposedThing> {
-    let td = processor.instantiate(model, spec)?;
+    let mut draft = processor.derive_partial(model, choices)?;
+    complete(&mut draft)?;
+    let td = processor.complete(draft, None, None)?;
     producer.expose(td, app).await
 }
 
@@ -277,14 +308,11 @@ pub async fn retire(exposed: ExposedThing, servient: &mut Servient) -> Result<()
 /// A provisioning tool borrows the compiled image while emitting board
 /// constants. The board owns the copied strings, code and referenced tables.
 pub fn provision<T: wot::host::provisioning::Translator>(
-    processor: &Processor,
-    model: &ThingModel,
-    spec: InstanceSpec,
+    td: &ThingDescription,
     role: wot::Role,
     board: &T,
     emit: impl FnOnce(wot::provisioned::Image<'_, T::Code>) -> Result<()>,
 ) -> Result<()> {
-    let td = processor.instantiate(model, spec)?;
-    let compiled = wot::host::provisioning::generate(&td, role, board)?;
+    let compiled = wot::host::provisioning::generate(td, role, board)?;
     emit(compiled.image())
 }

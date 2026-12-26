@@ -1,93 +1,53 @@
+//! Configured roles share closure. No local caller identities or policy service.
 use super::binding::*;
-use super::description::{Interface, ThingDescription};
 use super::*;
 use std::sync::{
     Weak,
     atomic::{AtomicBool, Ordering},
 };
-/// An authenticated inbound principal or the application's outbound identity.
+
+/// Inbound facts supplied by the trusted mapping. Distinguish the authenticated
+/// entity from any unverified end-user name carried in application data.
 #[derive(Clone)]
-pub struct Peer {
-    pub principal: Name,
-    pub endpoint: Name,
-}
-
-pub struct Grant {
-    pub credentials: Map<Name>, // references into the binding's credential provider
-}
-
-pub enum Purpose {
-    Send,
-    Handle,
-    Disclose,
-}
-
-pub trait Security: Send + Sync {
-    /// Qualify the actual endpoint and credential association. A Consumer
-    /// needs one supported conjunction. Publishers honor the full formula.
-    /// Eligibility grants no permission to send, handle or disclose.
-    fn supports(&self, role: Role, instance: &TargetConfig, path: &PreparedForm) -> Result<bool>;
-    fn authorize(
-        &self,
-        purpose: Purpose,
-        origin: Origin,
-        instance: &TargetConfig,
-        path: &PreparedForm,
-        peer: &Peer,
-    ) -> Result<Grant>;
+pub enum Peer {
+    Anonymous {
+        endpoint: Name,
+    },
+    Authenticated {
+        endpoint: Name,
+        issuer: Name,
+        subject: Name,
+    },
 }
 
 pub struct Builder {
     preparation: Arc<Preparation>,
-    clients: Vec<Arc<Compiler<dyn ClientBinding>>>,
-    servers: Vec<Arc<Compiler<dyn ServerBinding>>>,
+    clients: Vec<Arc<dyn ClientBinding>>,
+    servers: Vec<Arc<dyn ServerBinding>>,
 }
 
 pub(crate) struct Preparation {
-    pub deployment: Arc<Deployment>,
+    pub scope: Arc<Run>,
     pub codecs: Vec<Arc<dyn Codec>>,
 }
 
 impl Builder {
-    pub fn new(security: Arc<dyn Security>, codecs: Vec<Arc<dyn Codec>>) -> Self {
-        let deployment = Arc::new(Deployment {
-            security,
+    pub fn new(codecs: Vec<Arc<dyn Codec>>) -> Self {
+        let scope = Arc::new(Run {
             closed: AtomicBool::new(false),
         });
         Self {
-            preparation: Arc::new(Preparation { deployment, codecs }),
+            preparation: Arc::new(Preparation { scope, codecs }),
             clients: vec![],
             servers: vec![],
         }
     }
-
-    pub fn client(self, client: impl ClientBinding + 'static) -> Self {
-        let shared = Arc::new(client);
-        self.client_compiler(move |_, _| Ok(Some(shared.clone())))
-    }
-    pub fn client_compiler(
-        mut self,
-        compile: impl Fn(&Interface, &PreparedForm) -> Result<Option<Arc<dyn ClientBinding>>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.clients.push(Arc::new(compile));
+    pub fn client(mut self, binding: impl ClientBinding + 'static) -> Self {
+        self.clients.push(Arc::new(binding));
         self
     }
-
-    pub fn server(self, server: impl ServerBinding + 'static) -> Self {
-        let shared = Arc::new(server);
-        self.server_compiler(move |_, _| Ok(Some(shared.clone())))
-    }
-    pub fn server_compiler(
-        mut self,
-        compile: impl Fn(&Interface, &PreparedForm) -> Result<Option<Arc<dyn ServerBinding>>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.servers.push(Arc::new(compile));
+    pub fn server(mut self, binding: impl ServerBinding + 'static) -> Self {
+        self.servers.push(Arc::new(binding));
         self
     }
 
@@ -95,14 +55,16 @@ impl Builder {
     pub fn build(self) -> Servient {
         let consumer = (!self.clients.is_empty()).then(|| Consumer {
             preparation: self.preparation.clone(),
+            reusable: self.clients.iter().all(|b| b.reusable()),
             bindings: self.clients,
         });
         let producer = (!self.servers.is_empty()).then(|| Producer {
             preparation: self.preparation.clone(),
+            reusable: self.servers.iter().all(|b| b.reusable()),
             bindings: self.servers,
         });
         Servient {
-            deployment: self.preparation.deployment.clone(),
+            scope: self.preparation.scope.clone(),
             consumer,
             producer,
             cleanup: Shutdown::default(),
@@ -210,7 +172,7 @@ impl Drop for Shutdown {
 }
 
 pub struct Servient {
-    deployment: Arc<Deployment>,
+    scope: Arc<Run>,
     consumer: Option<Consumer>,
     producer: Option<Producer>,
     cleanup: Shutdown,
@@ -225,7 +187,7 @@ impl Servient {
     }
 
     fn close(&mut self) {
-        self.deployment.closed.store(true, Ordering::Release);
+        self.scope.closed.store(true, Ordering::Release);
         self.cleanup.close();
     }
 
@@ -243,32 +205,31 @@ impl Drop for Servient {
     }
 }
 
-pub(crate) struct Deployment {
-    pub security: Arc<dyn Security>,
+/// Shared even by continuations that outlive their initiating handle.
+pub(crate) struct Run {
     closed: AtomicBool,
 }
 
-impl Deployment {
-    fn check(&self) -> Result<()> {
+impl Run {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             Err(Failure::Retired)
         } else {
             Ok(())
         }
     }
-
-    pub(crate) fn attach(self: &Arc<Self>, target: TargetConfig) -> Result<Arc<Access>> {
+    pub(crate) fn stage(self: &Arc<Self>, target: Arc<Fixed>) -> Result<Arc<Access>> {
         self.check()?;
         Ok(Arc::new(Access {
             target,
-            deployment: self.clone(),
+            scope: self.clone(),
             active: AtomicBool::new(false),
         }))
     }
 }
 
-/// Opaque equality for local policy and original return paths. Weak pointers
-/// cannot keep a target or its credentials alive. No global ID allocator.
+/// Opaque equality for original registrations and return paths. Weak pointers
+/// cannot keep a target alive. No global ID allocator.
 #[derive(Clone)]
 pub struct Origin(Weak<Access>);
 impl PartialEq for Origin {
@@ -279,7 +240,7 @@ impl PartialEq for Origin {
 impl Eq for Origin {}
 
 /// Only the application holding this capability or the originating handle
-/// may revoke a Consumer attachment. Deployment shutdown covers all of them.
+/// may revoke a Consumer attachment. Servient shutdown covers all of them.
 #[derive(Clone)]
 pub struct Revoker(Weak<Access>);
 impl Revoker {
@@ -291,8 +252,8 @@ impl Revoker {
 }
 
 pub(crate) struct Access {
-    target: TargetConfig,
-    deployment: Arc<Deployment>,
+    target: Arc<Fixed>,
+    scope: Arc<Run>,
     active: AtomicBool,
 }
 
@@ -309,7 +270,7 @@ impl Access {
 
     // Called once before the owner is returned. Never reactivate on reuse.
     pub(crate) fn activate(&self) -> Result<()> {
-        self.deployment.check()?;
+        self.scope.check()?;
         self.active.store(true, Ordering::Release);
         Ok(())
     }
@@ -317,34 +278,19 @@ impl Access {
         if !self.active.load(Ordering::Acquire) {
             return Err(Failure::Retired);
         }
-        self.deployment.check()
+        self.scope.check()
     }
     pub(crate) fn revoke(&self) {
         self.active.store(false, Ordering::Release);
     }
-
-    /// The final successful check accepts this local step. Revocation rejects
-    /// subsequent admissions. Already accepted effects can still run later.
-    pub(crate) fn authorize(
-        self: &Arc<Self>,
-        purpose: Purpose,
-        path: &PreparedForm,
-        peer: &Peer,
-    ) -> Result<Grant> {
-        self.check()?;
-        let grant =
-            self.deployment
-                .security
-                .authorize(purpose, self.origin(), &self.target, path, peer)?;
-        self.check()?;
-        Ok(grant)
-    }
 }
 
+/// The binding gets the actual merged ordinary operands. Credential slots,
+/// expansion and destination trust stay with the selected mapping.
 pub struct Exchange {
     pub(crate) owner: Arc<Access>,
-    pub path: Arc<PreparedForm>,
-    pub options: Options,
+    pub(crate) path: Arc<PreparedForm>,
+    pub(crate) options: Options,
 }
 
 impl Exchange {
@@ -353,80 +299,32 @@ impl Exchange {
         path: Arc<PreparedForm>,
         mut options: Options,
     ) -> Result<Self> {
+        owner.check()?;
         if options.deadline <= std::time::Instant::now() {
             return Err(Failure::Deadline);
         }
-        owner.check()?;
-        if let Some(fixed) = owner.target.variables.get(&path.form.index) {
-            for (name, value) in fixed {
-                match options.variables.get(name) {
-                    Some(actual) if actual != value => return Err(Failure::InvalidData),
-                    Some(_) => (),
-                    None => {
-                        options.variables.insert(name.clone(), value.clone());
-                    }
-                }
-            }
-        }
-        validate_variables(
-            owner.description().interface(),
-            &path.key,
-            &options.variables,
-        )?;
+        owner.target.merge(path.form(), &mut options.variables)?;
         Ok(Self {
             owner: owner.clone(),
             path,
             options,
         })
     }
-
+    pub fn path(&self) -> &PreparedForm {
+        &self.path
+    }
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
     pub fn description(&self) -> &ThingDescription {
         self.owner.description()
     }
-
-    pub fn principal(&self) -> Option<&Name> {
-        self.owner.target.principal.as_ref()
-    }
-
-    pub fn disclose(&self, peer: &Peer) -> Result<()> {
-        self.owner
-            .authorize(Purpose::Disclose, &self.path, peer)
-            .map(drop)
-    }
-
-    pub fn target(&self) -> Result<Name> {
-        let metadata = self.owner.description().metadata();
-        let base = metadata
-            .base
-            .as_deref()
-            .or(metadata.retrieved_from.as_deref());
-        resolve(
-            base,
-            &self.owner.description().endpoint(&self.path.form).href,
-            &self.options.variables,
-        )
-    }
-
-    pub fn authorize(&self, destination: &Peer) -> Result<Grant> {
+    /// Last successful check accepts this local step. Later retirement does
+    /// not recall a committed step, wake a pending future or cancel on wire.
+    pub fn admit(&self) -> Result<()> {
         if self.options.deadline <= std::time::Instant::now() {
             return Err(Failure::Deadline);
         }
-        self.owner.authorize(Purpose::Send, &self.path, destination)
+        self.owner.check()
     }
-}
-
-fn resolve(base: Option<&str>, href: &str, variables: &Map<Value>) -> Result<Name> {
-    todo!("expand RFC 6570 variables and resolve against the applicable base")
-}
-
-pub(crate) fn validate_variables(
-    interface: &Interface,
-    key: &Key,
-    values: &Map<Value>,
-) -> Result<()> {
-    for name in values.keys() {
-        let schema = interface.variable(key, name).ok_or(Failure::InvalidData)?;
-        schema.check(super::data::Direction::ToThing, &values[name])?;
-    }
-    Ok(())
 }

@@ -4,31 +4,32 @@ use super::*;
 use adapters::ActionProfile;
 use std::sync::Mutex;
 use wot::host::{
-    Error, QueryResult, TargetConfig,
+    Exchange, Origin, QueryResult,
     binding::*,
-    data::Payload,
     producer::{Incoming, Ingress, Job},
-    runtime::{Exchange, Grant, Origin},
 };
 
-/// Each adapter qualifies its own vocabulary, credentials and representations.
+/// Both services qualify the actual account and protect their own handoff.
+/// The RPC target is the selected query Form. The URI is just an operand.
 pub trait Rpc: Send + Sync {
-    fn supports(&self, target: &TargetConfig, query: &PreparedForm) -> bool;
+    fn supports(&self, query: &PreparedForm, account: &Name) -> Result<bool>;
     fn status<'a>(
         &'a self,
         call: &'a Exchange,
-        grant: Grant,
-        job_uri: Name,
+        account: &'a Name,
+        job_uri: &'a Name,
     ) -> BoxFuture<'a, Outcome<QueryResult>>;
 }
 
+/// DELETE addresses the returned URI. Require an allowed audience and
+/// correlation with the invocation before applying credentials or sending.
 pub trait HttpCancel: Send + Sync {
-    fn supports(&self, target: &TargetConfig, cancel: &PreparedForm) -> bool;
+    fn supports(&self, cancel: &PreparedForm, account: &Name) -> Result<bool>;
     fn delete<'a>(
         &'a self,
         call: &'a Exchange,
-        peer: Peer,
-        grant: Grant,
+        account: &'a Name,
+        job_uri: &'a Name,
     ) -> BoxFuture<'a, Outcome<Reply>>;
 }
 
@@ -41,36 +42,44 @@ pub struct JobProfile {
     pub http: Arc<dyn HttpCancel>,
 }
 
-impl ActionProfile for JobProfile {
-    fn accepts(&self, target: &TargetConfig, start: &PreparedForm) -> bool {
-        target.td.interface().profiles.contains(&self.profile)
-            && target.td.endpoint(&start.form).href == self.invoke
+impl JobProfile {
+    fn accepts(&self, start: &PreparedForm) -> bool {
+        start.description().profiles().contains(&self.profile)
+            && start.form().href() == self.invoke.as_ref()
+            && start.form().variables().is_empty()
     }
+}
 
-    fn supports(
-        &self,
-        target: &TargetConfig,
-        start: &PreparedForm,
-        control: &PreparedForm,
-    ) -> bool {
-        let endpoint = &target.td.endpoint(&control.form).href;
-        self.accepts(target, start)
-            && match control.key.op {
+impl ActionProfile for JobProfile {
+    fn supports(&self, family: &Family<'_>, account: &Name) -> Result<bool> {
+        if !self.accepts(family.start) {
+            return Ok(false);
+        }
+        for path in family.controls {
+            if !path.form().variables().is_empty() {
+                return Ok(false);
+            }
+            let address = path.form().href();
+            let ok = match path.key().op {
                 Operation::QueryAction => {
-                    endpoint == &self.query && self.rpc.supports(target, control)
+                    address == self.query.as_ref() && self.rpc.supports(path, account)?
                 }
                 Operation::CancelAction => {
-                    endpoint == &self.cancel && self.http.supports(target, control)
+                    address == self.cancel.as_ref() && self.http.supports(path, account)?
                 }
                 _ => false,
+            };
+            if !ok {
+                return Ok(false);
             }
+        }
+        Ok(true)
     }
-
-    fn retain(self: Arc<Self>, uri: Name, principal: Name) -> Box<dyn ActionControl> {
+    fn retain(self: Arc<Self>, uri: Name, account: Name) -> Box<dyn ActionControl> {
         Box::new(RemoteJob {
             profile: self,
             uri,
-            principal,
+            account,
         })
     }
 }
@@ -78,50 +87,25 @@ impl ActionProfile for JobProfile {
 struct RemoteJob {
     profile: Arc<JobProfile>,
     uri: Name,
-    principal: Name,
+    account: Name,
 }
-
 impl ActionControl for RemoteJob {
     fn query(&self, call: Exchange) -> BoxFuture<'_, Outcome<QueryResult>> {
         Box::pin(async move {
-            // RPC service is the destination. The status URI is an operand.
-            let peer = Peer {
-                principal: self.principal.clone(),
-                endpoint: call.target().map_err(Error::before)?,
-            };
-            let grant = call.authorize(&peer).map_err(Error::before)?;
-            let result = self
-                .profile
+            call.admit().map_err(Error::before)?;
+            self.profile
                 .rpc
-                .status(&call, grant, self.uri.clone())
-                .await?;
-            let id = result.reply.response;
-            call.path
-                .validate_reply(
-                    call.description().interface(),
-                    Payload::Query(result.status.as_ref()),
-                    &result.reply,
-                )
-                .and_then(|_| call.disclose(&peer))
-                .map_err(|cause| id.failed(cause))?;
-            Ok(result)
+                .status(&call, &self.account, &self.uri)
+                .await
         })
     }
-
     fn cancel(&self, call: Exchange) -> BoxFuture<'_, Outcome<Reply>> {
         Box::pin(async move {
-            // This profile authorizes DELETE at the returned URI itself.
-            let peer = Peer {
-                principal: self.principal.clone(),
-                endpoint: self.uri.clone(),
-            };
-            let grant = call.authorize(&peer).map_err(Error::before)?;
-            let reply = self.profile.http.delete(&call, peer.clone(), grant).await?;
-            call.path
-                .validate_reply(call.description().interface(), Payload::Control, &reply)
-                .and_then(|_| call.disclose(&peer))
-                .map_err(|cause| reply.response.failed(cause))?;
-            Ok(reply)
+            call.admit().map_err(Error::before)?;
+            self.profile
+                .http
+                .delete(&call, &self.account, &self.uri)
+                .await
         })
     }
 }
@@ -129,17 +113,13 @@ impl ActionControl for RemoteJob {
 // Cooperating server methods return clones of this same Arc as their resolver.
 // The application, independently of the Consumer, owns expiry and job storage.
 impl Resolver for Jobs {
-    fn connects(
-        &self,
-        target: &TargetConfig,
-        start: &PreparedForm,
-        control: &PreparedForm,
-    ) -> bool {
-        let endpoint = &target.td.endpoint(&control.form).href;
-        self.profile.accepts(target, start)
-            && match control.key.op {
-                Operation::QueryAction => endpoint == &self.profile.query,
-                Operation::CancelAction => endpoint == &self.profile.cancel,
+    fn connects(&self, start: &PreparedForm, control: &PreparedForm) -> bool {
+        let endpoint = control.form().href();
+        self.profile.accepts(start)
+            && control.form().variables().is_empty()
+            && match control.key().op {
+                Operation::QueryAction => endpoint == self.profile.query.as_ref(),
+                Operation::CancelAction => endpoint == self.profile.cancel.as_ref(),
                 _ => false,
             }
     }
@@ -152,7 +132,7 @@ pub struct Jobs {
 
 struct Entry {
     owner: Origin,
-    principal: Name,
+    principal: (Name, Name),
     action: Name,
     job: Arc<dyn Job>,
 }
@@ -170,10 +150,16 @@ impl Jobs {
         self: &Arc<Self>,
         uri: Name,
         owner: Origin,
-        principal: Name,
+        peer: &Peer,
         action: Name,
         job: Arc<dyn Job>,
     ) -> Result<()> {
+        let Peer::Authenticated {
+            issuer, subject, ..
+        } = peer
+        else {
+            return Err(Failure::Denied);
+        };
         let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(&uri) {
             return Err(Failure::Conflict);
@@ -182,7 +168,7 @@ impl Jobs {
             uri,
             Entry {
                 owner,
-                principal,
+                principal: (issuer.clone(), subject.clone()),
                 action,
                 job,
             },
@@ -191,12 +177,19 @@ impl Jobs {
     }
 
     /// Both publishers use the authenticated principal in the same namespace.
-    pub fn resolve(&self, ingress: &Ingress, principal: &Name, uri: &str) -> Result<Incoming> {
+    pub fn resolve(&self, ingress: &Ingress, peer: &Peer, uri: &str) -> Result<Incoming> {
         let entries = self.entries.lock().unwrap();
         let entry = entries.get(uri).ok_or(Failure::Retired)?;
-        let key = &ingress.path.key;
+        let key = ingress.path().key();
+        let Peer::Authenticated {
+            issuer, subject, ..
+        } = peer
+        else {
+            return Err(Failure::Denied);
+        };
         if entry.owner != ingress.origin()
-            || &entry.principal != principal
+            || &entry.principal.0 != issuer
+            || &entry.principal.1 != subject
             || key.name.as_ref() != Some(&entry.action)
         {
             return Err(Failure::Denied);

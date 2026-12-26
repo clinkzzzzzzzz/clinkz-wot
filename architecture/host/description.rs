@@ -25,15 +25,6 @@ pub enum Edition {
     Td11,
 }
 
-/// Common source terms with original spelling, including nested extensions.
-/// The original tree has slots for metadata and each Form's address and
-/// extension terms. Serialization fills those slots from the admitted TD.
-#[derive(PartialEq, Eq)]
-pub struct Vocabulary {
-    pub root: Map<Value>,
-    pub contexts: Map<Value>,
-}
-
 #[derive(PartialEq, Eq)]
 pub struct Schema {
     pub terms: Map<Value>,
@@ -69,46 +60,73 @@ pub struct ExpectedResponse {
     pub terms: Map<Value>,
 }
 
+/// Ordinary variable declarations and Forms live at one of these four scopes.
+/// Names from different affordance maps may coincide.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    Thing,
+    Property(Name),
+    Action(Name),
+    Event(Name),
+}
+
+impl Scope {
+    fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Thing => None,
+            Self::Property(n) | Self::Action(n) | Self::Event(n) => Some(n),
+        }
+    }
+    fn target(&self) -> Target {
+        match self {
+            Self::Thing => Target::Thing,
+            Self::Property(_) => Target::Property,
+            Self::Action(_) => Target::Action,
+            Self::Event(_) => Target::Event,
+        }
+    }
+}
+
+/// Borrow these effective terms via Form. The source still records omissions.
 #[derive(PartialEq, Eq)]
-pub struct Form {
-    /// Index in document order. One Form can supply several operations.
-    pub index: usize,
-    pub operations: Option<Vec<Operation>>,
+pub struct FormTerms {
+    pub scope: Scope,
+    pub operations: Vec<Operation>,
     pub media_type: Name,
     pub coding: Option<Name>,
     pub subprotocol: Option<Name>,
-    pub security: Option<Vec<Name>>,
+    pub declared_security: Option<Vec<Name>>,
     pub scopes: Vec<Name>,
     pub response: ExpectedResponse,
     pub additional: Vec<ExpectedResponse>,
 }
 
-/// The entire Form extension vocabulary travels with the actual href.
-/// Each binding decides which values change the mapping or only the target.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Endpoint {
+pub(super) struct OccurrenceTerms {
     pub href: Name,
-    pub terms: Arc<Map<Value>>,
+    pub scheme: Name, // effective scheme including base and retrieval context
+    pub declared: Map<Value>,
+    pub expanded: Map<Value>,          // scoped vocabulary by expanded IRI
+    pub ordinary_variables: Vec<Name>, // template references, excluding security parameters
 }
 
 #[derive(PartialEq, Eq)]
 pub enum AffordanceKind {
     Property {
-        schema: Schema,
+        schema: Arc<Schema>,
         observable: bool,
     },
     Action {
-        input: Option<Schema>,
-        output: Option<Schema>,
+        input: Option<Arc<Schema>>,
+        output: Option<Arc<Schema>>,
         safe: bool,
         idempotent: bool,
         synchronous: Option<bool>,
     },
     Event {
-        subscription: Option<Schema>,
-        data: Option<Schema>,
-        data_response: Option<Schema>,
-        cancellation: Option<Schema>,
+        subscription: Option<Arc<Schema>>,
+        data: Option<Arc<Schema>>,
+        data_response: Option<Arc<Schema>>,
+        cancellation: Option<Arc<Schema>>,
     },
 }
 
@@ -116,14 +134,15 @@ pub enum AffordanceKind {
 pub struct InteractionAffordance {
     pub kind: AffordanceKind,
     pub variables: Map<Schema>,
-    pub forms: Vec<Arc<Form>>,
     pub terms: Map<Value>,
 }
 
+/// Private storage. Structural equality can share semantics and indexing.
+/// It says nothing about the suitability of a binding.
 #[derive(PartialEq, Eq)]
-pub struct Interface {
+pub(super) struct Structure {
     pub edition: Edition,
-    pub vocabulary: Vocabulary,
+    pub contexts: Map<Value>, // resolved catalog entries actually used during projection
     pub profiles: Vec<Name>,
     pub links: Vec<Link>,
     pub schemas: Map<Schema>,
@@ -133,25 +152,11 @@ pub struct Interface {
     pub properties: Map<InteractionAffordance>,
     pub actions: Map<InteractionAffordance>,
     pub events: Map<InteractionAffordance>,
-    pub forms: Vec<Arc<Form>>,
-    operations: BTreeMap<Key, Vec<Arc<Form>>>,
+    pub forms: Vec<FormTerms>,
+    pub operations: BTreeMap<Key, Vec<usize>>,
 }
 
-impl Interface {
-    pub fn operations(&self) -> &BTreeMap<Key, Vec<Arc<Form>>> {
-        &self.operations
-    }
-
-    pub fn declarations(&self) -> impl Iterator<Item = crate::FormOp<'_>> + Clone {
-        self.operations.iter().flat_map(|(key, forms)| {
-            forms.iter().map(move |form| crate::FormOp {
-                name: key.name.as_deref(),
-                op: key.op,
-                form: form.index,
-            })
-        })
-    }
-
+impl Structure {
     pub fn interaction(&self, key: &Key) -> Option<&InteractionAffordance> {
         let name = key.name.as_ref()?;
         match key.op.target() {
@@ -162,80 +167,59 @@ impl Interface {
         }
     }
 
-    pub fn variable(&self, key: &Key, name: &str) -> Option<&Schema> {
-        self.interaction(key)
-            .and_then(|a| a.variables.get(name))
-            .or_else(|| self.variables.get(name))
-    }
-
-    pub fn requirements<'a>(&'a self, form: &'a Form) -> &'a [Name] {
-        form.security.as_deref().unwrap_or(&self.security)
-    }
-
     fn index(&mut self) -> Result<()> {
         use Operation::*;
-        let mut index = BTreeMap::<Key, Vec<Arc<Form>>>::new();
-        let mut add = |name: Option<&Name>, target, forms: &[Arc<Form>], defaults: &[Operation]| {
-            for form in forms {
-                let ops = form.operations.as_deref().unwrap_or(defaults);
-                if ops.is_empty() {
+        self.operations.clear();
+        for (slot, form) in self.forms.iter_mut().enumerate() {
+            // Only omission reaches here empty. Reject an explicit empty array
+            // during projection. Apply defaults before splitting by operation.
+            if form.operations.is_empty() {
+                form.operations = match &form.scope {
+                    Scope::Property(name) => {
+                        let Some(AffordanceKind::Property { schema, .. }) =
+                            self.properties.get(name).map(|a| &a.kind)
+                        else {
+                            return Err(Failure::InvalidDescription);
+                        };
+                        match (self.edition, schema.read_only, schema.write_only) {
+                            (Edition::Td10, ..) | (_, false, false) => {
+                                vec![ReadProperty, WriteProperty]
+                            }
+                            (_, true, false) => vec![ReadProperty],
+                            (_, false, true) => vec![WriteProperty],
+                            _ => return Err(Failure::InvalidDescription),
+                        }
+                    }
+                    Scope::Action(_) => vec![InvokeAction],
+                    Scope::Event(_) if self.edition == Edition::Td10 => vec![SubscribeEvent],
+                    Scope::Event(_) => vec![SubscribeEvent, UnsubscribeEvent],
+                    Scope::Thing => return Err(Failure::InvalidDescription),
+                };
+            }
+            for &op in &form.operations {
+                let new = matches!(
+                    op,
+                    QueryAction
+                        | CancelAction
+                        | ObserveAllProperties
+                        | UnobserveAllProperties
+                        | SubscribeAllEvents
+                        | UnsubscribeAllEvents
+                        | QueryAllActions
+                );
+                if op.target() != form.scope.target() || (new && self.edition == Edition::Td10) {
                     return Err(Failure::InvalidDescription);
                 }
-                for &op in ops {
-                    let newer = matches!(
-                        op,
-                        QueryAction
-                            | CancelAction
-                            | ObserveAllProperties
-                            | UnobserveAllProperties
-                            | SubscribeAllEvents
-                            | UnsubscribeAllEvents
-                            | QueryAllActions
-                    );
-                    if op.target() != target || (self.edition == Edition::Td10 && newer) {
-                        return Err(Failure::InvalidDescription);
-                    }
-                    index
-                        .entry(Key {
-                            op,
-                            name: name.cloned(),
-                        })
-                        .or_default()
-                        .push(form.clone());
+                let key = Key {
+                    op,
+                    name: form.scope.name().cloned(),
+                };
+                let slots = self.operations.entry(key).or_default();
+                if slots.last() != Some(&slot) {
+                    slots.push(slot);
                 }
             }
-            Ok(())
-        };
-        for (name, a) in &self.properties {
-            let AffordanceKind::Property { schema, .. } = &a.kind else {
-                return Err(Failure::InvalidDescription);
-            };
-            // TD 2020 §5.4 gives both operations. TD 1.1 conditions the
-            // default on the access flags. Explicit op always wins.
-            let defaults: &[Operation] = match (self.edition, schema.read_only, schema.write_only) {
-                (Edition::Td10, ..) | (_, false, false) => &[ReadProperty, WriteProperty],
-                (_, true, false) => &[ReadProperty],
-                (_, false, true) => &[WriteProperty],
-                (_, true, true) => return Err(Failure::InvalidDescription),
-            };
-            add(Some(name), Target::Property, &a.forms, defaults)?;
         }
-        for (name, a) in &self.actions {
-            add(Some(name), Target::Action, &a.forms, &[InvokeAction])?;
-        }
-        for (name, a) in &self.events {
-            add(
-                Some(name),
-                Target::Event,
-                &a.forms,
-                match self.edition {
-                    Edition::Td10 => &[SubscribeEvent],
-                    Edition::Td11 => &[SubscribeEvent, UnsubscribeEvent],
-                },
-            )?;
-        }
-        add(None, Target::Thing, &self.forms, &[])?;
-        self.operations = index;
         Ok(())
     }
 }
@@ -249,79 +233,222 @@ pub struct Metadata {
     pub retrieved_from: Option<Name>,
 }
 
-impl Metadata {
-    pub fn base_scheme(&self) -> Option<&str> {
-        self.base
-            .as_deref()
-            .or(self.retrieved_from.as_deref())
-            .and_then(|uri| uri.split_once(':'))
-            .map(|(scheme, _)| scheme)
+struct Individual {
+    structure: Arc<Structure>,
+    metadata: Metadata,
+    source: Map<Value>,
+    forms: Vec<OccurrenceTerms>,
+}
+
+/// The unit of admission. No caller can supply a foreign Form or a raw slot.
+#[derive(Clone)]
+pub struct ThingDescription(Arc<Individual>);
+
+#[derive(Clone, Copy)]
+pub struct Form<'a> {
+    td: &'a ThingDescription,
+    pub(super) slot: usize,
+}
+
+impl std::ops::Deref for Form<'_> {
+    type Target = FormTerms;
+    fn deref(&self) -> &FormTerms {
+        &self.td.structure().forms[self.slot]
     }
 }
 
-#[derive(Clone)]
-pub struct ThingDescription {
-    pub(crate) interface: Arc<Interface>,
-    metadata: Metadata,
-    endpoints: Arc<[Endpoint]>,
+impl<'a> Form<'a> {
+    pub fn description(self) -> &'a ThingDescription {
+        self.td
+    }
+    pub fn href(self) -> &'a str {
+        &self.td.0.forms[self.slot].href
+    }
+    pub fn scheme(self) -> &'a str {
+        &self.td.0.forms[self.slot].scheme
+    }
+    pub fn declared(self) -> &'a Map<Value> {
+        &self.td.0.forms[self.slot].declared
+    }
+    pub fn expanded(self) -> &'a Map<Value> {
+        &self.td.0.forms[self.slot].expanded
+    }
+    pub fn variables(self) -> &'a [Name] {
+        &self.td.0.forms[self.slot].ordinary_variables
+    }
+    pub fn affordance(self) -> Option<&'a InteractionAffordance> {
+        self.td.affordance(&self.scope)
+    }
+    /// All references apply together. Each may itself name a combination.
+    pub fn security(self) -> &'a [Name] {
+        let s = self.td.structure();
+        s.forms[self.slot]
+            .declared_security
+            .as_deref()
+            .unwrap_or(&s.security)
+    }
+    pub(super) fn declaration(self, op: Operation) -> crate::FormOp<'a> {
+        let scope = &self.td.structure().forms[self.slot].scope;
+        crate::FormOp {
+            name: scope.name().map(AsRef::as_ref),
+            op,
+            form: self.slot,
+        }
+    }
 }
 
 impl ThingDescription {
-    pub fn interface(&self) -> &Interface {
-        &self.interface
+    pub(super) fn structure(&self) -> &Structure {
+        &self.0.structure
+    }
+    pub(super) fn form(&self, slot: usize) -> Form<'_> {
+        Form { td: self, slot }
+    }
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn edition(&self) -> Edition {
+        self.structure().edition
+    }
+    pub fn source(&self) -> &Map<Value> {
+        &self.0.source
+    }
+    /// Resolved context documents used by this TD, indexed by absolute URI.
+    /// Interpret them together with the inline contexts at each source node.
+    pub fn contexts(&self) -> &Map<Value> {
+        &self.structure().contexts
     }
     pub fn metadata(&self) -> &Metadata {
-        &self.metadata
+        &self.0.metadata
+    }
+    pub fn profiles(&self) -> &[Name] {
+        &self.structure().profiles
+    }
+    pub fn links(&self) -> &[Link] {
+        &self.structure().links
+    }
+    pub fn schemas(&self) -> &Map<Schema> {
+        &self.structure().schemas
+    }
+    pub fn variables(&self) -> &Map<Schema> {
+        &self.structure().variables
+    }
+    pub fn security(&self) -> &[Name] {
+        &self.structure().security
+    }
+    pub fn security_definitions(&self) -> &Map<SecurityScheme> {
+        &self.structure().security_definitions
+    }
+    pub fn properties(&self) -> &Map<InteractionAffordance> {
+        &self.structure().properties
+    }
+    pub fn actions(&self) -> &Map<InteractionAffordance> {
+        &self.structure().actions
+    }
+    pub fn events(&self) -> &Map<InteractionAffordance> {
+        &self.structure().events
+    }
+    pub fn affordance(&self, scope: &Scope) -> Option<&InteractionAffordance> {
+        match scope {
+            Scope::Thing => None,
+            Scope::Property(n) => self.properties().get(n),
+            Scope::Action(n) => self.actions().get(n),
+            Scope::Event(n) => self.events().get(n),
+        }
+    }
+    pub fn forms(&self) -> impl Iterator<Item = Form<'_>> {
+        (0..self.0.forms.len()).map(|slot| self.form(slot))
+    }
+    pub fn root_forms(&self) -> impl Iterator<Item = Form<'_>> {
+        self.forms().filter(|f| f.scope == Scope::Thing)
+    }
+    pub fn forms_at(&self, scope: Scope) -> impl Iterator<Item = Form<'_>> {
+        self.forms().filter(move |f| f.scope == scope)
+    }
+    pub fn operations(&self) -> impl Iterator<Item = (&Key, Form<'_>)> {
+        self.structure()
+            .operations
+            .iter()
+            .flat_map(move |(key, slots)| slots.iter().map(move |&slot| (key, self.form(slot))))
     }
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        todo!("restore metadata, all hrefs and scoped extension terms into preserved source slots")
+        todo!("serialize the preserved semantic source, including scoped terms")
     }
-
-    pub fn endpoints(&self) -> &[Endpoint] {
-        &self.endpoints
-    }
-    pub fn endpoint(&self, form: &Form) -> &Endpoint {
-        &self.endpoints[form.index]
-    }
-
-    /// Controlled fleet construction. Substituting an address still requires
-    /// validating the resulting complete document, including template scope.
-    pub fn specialize(&self, metadata: Metadata, endpoints: Arc<[Endpoint]>) -> Result<Self> {
-        if endpoints.len() != self.endpoints.len() {
-            return Err(Failure::InvalidDescription);
+    pub fn fixed(&self) -> Fixed {
+        Fixed {
+            td: self.clone(),
+            values: BTreeMap::new(),
         }
-        let td = Self {
-            interface: self.interface.clone(),
-            metadata,
-            endpoints,
-        };
-        td.validate_instance()?;
-        Ok(td)
     }
+    pub fn draft(&self) -> Draft {
+        Draft {
+            root: self.source().clone(),
+            inherited: None,
+        }
+    }
+}
 
-    fn validate_instance(&self) -> Result<()> {
-        validate_metadata(&self.interface, &self.metadata)?;
-        for (key, forms) in self.interface.operations() {
-            for form in forms {
-                validate_endpoint(self, key, self.endpoint(form))?;
+/// An assignment to existing declarations in this exact TD. A call may
+/// repeat a fixed value. It cannot substitute another one.
+pub struct Fixed {
+    pub(super) td: ThingDescription,
+    values: BTreeMap<Scope, Map<Value>>,
+}
+
+impl Fixed {
+    pub fn description(&self) -> &ThingDescription {
+        &self.td
+    }
+    pub fn set(&mut self, scope: Scope, name: Name, value: Value) -> Result<()> {
+        let schema = match &scope {
+            Scope::Thing => self.td.variables().get(&name),
+            _ => self
+                .td
+                .affordance(&scope)
+                .and_then(|a| a.variables.get(&name)),
+        }
+        .ok_or(Failure::InvalidData)?;
+        schema.check(data::Direction::ToThing, &value)?;
+        let map = self.values.entry(scope).or_default();
+        if map.contains_key(&name) {
+            return Err(Failure::Conflict);
+        }
+        map.insert(name, value);
+        Ok(())
+    }
+    pub fn get(&self, scope: &Scope, name: &str) -> Option<&Value> {
+        self.values.get(scope)?.get(name)
+    }
+    pub(super) fn merge(&self, form: Form<'_>, args: &mut Map<Value>) -> Result<()> {
+        if !self.td.same(form.td) {
+            return Err(Failure::Conflict);
+        }
+        if args.keys().any(|n| !form.variables().contains(n)) {
+            return Err(Failure::InvalidData);
+        }
+        for name in form.variables() {
+            let (scope, schema) = match form.affordance().and_then(|a| a.variables.get(name)) {
+                Some(schema) => (&form.scope, schema),
+                None => (
+                    &Scope::Thing,
+                    self.td
+                        .variables()
+                        .get(name)
+                        .ok_or(Failure::InvalidDescription)?,
+                ),
+            };
+            if let Some(fixed) = self.get(scope, name) {
+                if args.get(name).is_some_and(|v| v != fixed) {
+                    return Err(Failure::Conflict);
+                }
+                args.insert(name.clone(), fixed.clone());
+            }
+            if let Some(v) = args.get(name) {
+                schema.check(data::Direction::ToThing, v)?;
             }
         }
         Ok(())
     }
-
-    /// Independently admitted descriptions can share structurally equal
-    /// semantics. Preserve every individual endpoint and the original metadata.
-    pub(crate) fn share(&mut self, common: &Arc<Interface>) -> Result<()> {
-        if !Arc::ptr_eq(&self.interface, common) && self.interface != *common {
-            return Err(Failure::Conflict);
-        }
-        self.interface = common.clone();
-        Ok(())
-    }
-}
-
-fn validate_endpoint(td: &ThingDescription, key: &Key, endpoint: &Endpoint) -> Result<()> {
-    todo!("check href, variable declarations, context and extension grammar for this edition")
 }
 
 pub struct ThingModel {
@@ -335,11 +462,50 @@ impl ThingModel {
     }
 }
 
-pub struct InstanceSpec {
-    pub metadata: Option<Metadata>,
+/// A single model occurrence. Optional selections are the model's JSON
+/// Pointers. Composition into several linked Things uses several drafts.
+pub struct Choices {
     pub substitutions: Map<Value>,
-    pub optional_affordances: Vec<Name>,
-    pub communication: Vec<Map<Value>>,
+    pub optional: Vec<Name>,
+}
+
+/// An ordinary TD tree under construction. Authors may append to the actual
+/// forms array, complete one partial Form or deliberately edit a declaration.
+/// A draft confers no right to consume, mount or provision anything.
+pub struct Draft {
+    root: Map<Value>,
+    inherited: Option<Map<Value>>,
+}
+
+impl Draft {
+    pub fn root_mut(&mut self) -> &mut Map<Value> {
+        &mut self.root
+    }
+    pub fn forms_mut(&mut self, scope: Scope) -> Result<&mut Vec<Value>> {
+        let mut node = &mut self.root;
+        let child = match scope {
+            Scope::Thing => None,
+            Scope::Property(n) => Some(("properties", n)),
+            Scope::Action(n) => Some(("actions", n)),
+            Scope::Event(n) => Some(("events", n)),
+        };
+        if let Some((section, n)) = child {
+            let Some(Value::Object(map)) = node.get_mut(section) else {
+                return Err(Failure::InvalidDescription);
+            };
+            let Some(Value::Object(a)) = map.get_mut(&n) else {
+                return Err(Failure::InvalidDescription);
+            };
+            node = a;
+        }
+        match node
+            .entry("forms".into())
+            .or_insert_with(|| Value::Array(vec![]))
+        {
+            Value::Array(forms) => Ok(forms),
+            _ => Err(Failure::InvalidDescription),
+        }
+    }
 }
 
 pub struct Processor {
@@ -351,7 +517,7 @@ pub struct Processor {
 
 impl Processor {
     pub fn admit(&self, input: Document) -> Result<ThingDescription> {
-        self.interpret(self.parse(&input.bytes)?, input.retrieved_from)
+        self.interpret(self.parse(&input.bytes)?, input.retrieved_from, None)
     }
 
     pub fn model(&self, input: Document) -> Result<ThingModel> {
@@ -363,31 +529,45 @@ impl Processor {
         })
     }
 
-    pub fn instantiate(
-        &self,
-        model: &ThingModel,
-        instance: InstanceSpec,
-    ) -> Result<ThingDescription> {
+    pub fn derive_partial(&self, model: &ThingModel, choices: Choices) -> Result<Draft> {
         let expanded = self.expand(&model.partial, model.origin.as_deref())?;
-        let partial = specialize(
-            expanded,
-            instance.substitutions,
-            instance.optional_affordances,
-        )?;
-        let complete = complete(partial, instance.metadata, instance.communication)?;
-        self.interpret(complete, None)
+        let root = specialize(expanded, choices.substitutions, choices.optional)?;
+        Ok(Draft {
+            inherited: Some(root.clone()),
+            root,
+        })
     }
 
-    fn interpret(&self, root: Map<Value>, origin: Option<Name>) -> Result<ThingDescription> {
-        let (mut interface, metadata, endpoints) = self.project(root, origin)?;
-        interface.index()?;
-        validate_graph(&interface)?;
-        let td = ThingDescription {
-            interface: Arc::new(interface),
-            metadata,
-            endpoints,
-        };
-        td.validate_instance()?;
+    /// Use the final document URI for relative references. A prototype is a
+    /// storage hint only. Every edit goes through full independent admission.
+    pub fn complete(
+        &self,
+        draft: Draft,
+        uri: Option<Name>,
+        prototype: Option<&ThingDescription>,
+    ) -> Result<ThingDescription> {
+        if let Some(original) = draft.inherited {
+            self.check_derivation(&original, &draft.root)?;
+        }
+        self.interpret(draft.root, uri, prototype)
+    }
+
+    fn check_derivation(&self, _inherited: &Map<Value>, _completed: &Map<Value>) -> Result<()> {
+        todo!(
+            "preserve required model constraints, contexts and security across edits and composition"
+        )
+    }
+
+    fn interpret(
+        &self,
+        source: Map<Value>,
+        origin: Option<Name>,
+        prototype: Option<&ThingDescription>,
+    ) -> Result<ThingDescription> {
+        let (mut structure, metadata, forms) = self.project(&source, origin)?;
+        structure.index()?;
+        let td = assemble(structure, metadata, forms, source, prototype)?;
+        validate_graph(&td)?;
         Ok(td)
     }
 
@@ -400,19 +580,19 @@ impl Processor {
 
     fn project(
         &self,
-        root: Map<Value>,
-        origin: Option<Name>,
-    ) -> Result<(Interface, Metadata, Arc<[Endpoint]>)> {
+        _root: &Map<Value>,
+        _origin: Option<Name>,
+    ) -> Result<(Structure, Metadata, Vec<OccurrenceTerms>)> {
         todo!(
-            "recognize edition and contexts, check all required terms and types, project every section and apply edition defaults including response media and success"
+            "project every scope in order, resolve contexts and base, reject empty op, apply response defaults, distinguish ordinary and protected URI variables"
         )
     }
 
-    fn validate_model(&self, partial: &Map<Value>) -> Result<()> {
+    fn validate_model(&self, _partial: &Map<Value>) -> Result<()> {
         todo!("TM grammar including optional pointers and placeholders")
     }
 
-    fn expand(&self, model: &Map<Value>, origin: Option<&str>) -> Result<Map<Value>> {
+    fn expand(&self, _model: &Map<Value>, _origin: Option<&str>) -> Result<Map<Value>> {
         todo!(
             "resolve tm:extends and tm:ref from the supplied catalog, retain contexts, reject cycles, apply merge patches"
         )
@@ -420,65 +600,71 @@ impl Processor {
 }
 
 fn specialize(
-    model: Map<Value>,
-    substitutions: Map<Value>,
-    optional: Vec<Name>,
+    _model: Map<Value>,
+    _substitutions: Map<Value>,
+    _optional: Vec<Name>,
 ) -> Result<Map<Value>> {
     todo!("retain required and selected affordances, substitute values, remove TM markers")
 }
 
-fn complete(
-    partial: Map<Value>,
-    metadata: Option<Metadata>,
-    communication: Vec<Map<Value>>,
-) -> Result<Map<Value>> {
-    todo!(
-        "apply instance metadata and fill missing forms and security from publisher contributions or provisioning"
-    )
-}
-
-fn validate_graph(interface: &Interface) -> Result<()> {
-    if interface.security.is_empty() {
+fn assemble(
+    structure: Structure,
+    metadata: Metadata,
+    forms: Vec<OccurrenceTerms>,
+    source: Map<Value>,
+    prototype: Option<&ThingDescription>,
+) -> Result<ThingDescription> {
+    if forms.len() != structure.forms.len() {
         return Err(Failure::InvalidDescription);
     }
-    for names in std::iter::once(&interface.security).chain(
-        interface
-            .security_definitions
-            .values()
-            .filter_map(|s| match s {
-                SecurityScheme::OneOf(v) | SecurityScheme::AllOf(v) => Some(v),
-                _ => None,
-            }),
-    ) {
-        for name in names {
-            if !interface.security_definitions.contains_key(name) {
+    let structure = match prototype {
+        Some(other) if other.structure() == &structure => other.0.structure.clone(),
+        _ => Arc::new(structure),
+    };
+    Ok(ThingDescription(Arc::new(Individual {
+        structure,
+        metadata,
+        source,
+        forms,
+    })))
+}
+
+fn validate_graph(td: &ThingDescription) -> Result<()> {
+    let s = td.structure();
+    let check = |names: &[Name]| {
+        if names.is_empty()
+            || names
+                .iter()
+                .any(|name| !s.security_definitions.contains_key(name))
+        {
+            Err(Failure::InvalidDescription)
+        } else {
+            Ok(())
+        }
+    };
+    check(&s.security)?;
+    for scheme in s.security_definitions.values() {
+        if let SecurityScheme::AllOf(v) | SecurityScheme::OneOf(v) = scheme {
+            check(v)?;
+        }
+    }
+    for f in td.forms() {
+        check(f.security())?;
+        for response in &f.additional {
+            if response
+                .schema
+                .as_ref()
+                .is_some_and(|n| !s.schemas.contains_key(n))
+            {
                 return Err(Failure::InvalidDescription);
             }
         }
     }
-    for forms in interface.operations.values() {
-        for form in forms {
-            for name in interface.requirements(form) {
-                if !interface.security_definitions.contains_key(name) {
-                    return Err(Failure::InvalidDescription);
-                }
-            }
-            for response in &form.additional {
-                if let Some(schema) = &response.schema
-                    && !interface.schemas.contains_key(schema)
-                {
-                    return Err(Failure::InvalidDescription);
-                }
-            }
-        }
-    }
     todo!(
-        "check schema constraints, presence and access flags on every affordance and cycles in all security definitions"
+        "validate metadata, schemas, access flags, security cycles and locations, templates and reference resolution under the selected edition"
     )
 }
 
-fn validate_metadata(interface: &Interface, metadata: &Metadata) -> Result<()> {
-    todo!(
-        "check instance fields and resolution of relative references against base and retrieval URI"
-    )
-}
+#[cfg(test)]
+#[path = "scenarios.rs"]
+mod scenarios;

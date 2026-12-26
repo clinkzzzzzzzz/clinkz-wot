@@ -1,7 +1,7 @@
 //! Data direction belongs to the WoT operation. Wire branch recognition
 //! belongs to the binding. The selected representation belongs to a codec.
 use super::binding::PreparedForm;
-use super::description::{AffordanceKind, Interface, Schema};
+use super::description::{AffordanceKind, Schema, Structure};
 use super::*;
 
 pub enum Direction {
@@ -10,7 +10,20 @@ pub enum Direction {
 }
 
 impl Schema {
-    pub fn check(&self, direction: Direction, value: &Value) -> Result<()> {
+    pub fn check(&self, _direction: Direction, value: &Value) -> Result<()> {
+        // Executable subset for the scenarios. Never approximate a richer schema.
+        if self.terms.len() == 1
+            && matches!(self.terms.get("type"),Some(Value::Text(t)) if &**t=="string")
+            && self.alternatives.is_empty()
+            && self.items.is_empty()
+            && self.properties.is_empty()
+        {
+            return if matches!(value, Value::Text(_)) {
+                Ok(())
+            } else {
+                Err(Failure::InvalidData)
+            };
+        }
         todo!(
             "evaluate TD data constraints and directional member rules, allowing additional returned fields"
         )
@@ -25,7 +38,7 @@ fn optional(schema: Option<&Schema>, value: Option<&Value>, direction: Direction
     }
 }
 
-impl Interface {
+impl Structure {
     fn property(&self, name: &str) -> Result<&Schema> {
         match self.properties.get(name).map(|i| &i.kind) {
             Some(AffordanceKind::Property { schema, .. }) => Ok(schema),
@@ -36,7 +49,7 @@ impl Interface {
     pub fn check_occurrence(&self, event: bool, occurrence: &Occurrence) -> Result<()> {
         let schema = if event {
             match self.events.get(&occurrence.member).map(|i| &i.kind) {
-                Some(AffordanceKind::Event { data, .. }) => data.as_ref(),
+                Some(AffordanceKind::Event { data, .. }) => data.as_deref(),
                 _ => return Err(Failure::InvalidData),
             }
         } else {
@@ -51,7 +64,8 @@ impl Interface {
 }
 
 impl PreparedForm {
-    pub fn validate_request(&self, td: &Interface, request: &Request) -> Result<()> {
+    pub(super) fn validate_request(&self, request: &Request) -> Result<()> {
+        let td = self.description().structure();
         use Direction::ToThing;
         if request.key() != self.key {
             return Err(Failure::InvalidData);
@@ -92,12 +106,12 @@ impl PreparedForm {
                     AffordanceKind::Event { subscription, .. } => subscription,
                     _ => return Err(Failure::InvalidData),
                 };
-                optional(schema.as_ref(), input.as_ref(), ToThing)
+                optional(schema.as_deref(), input.as_ref(), ToThing)
             }
             Request::SubscribeAll(inputs) => {
                 for (name, event) in &td.events {
                     if let AffordanceKind::Event { subscription, .. } = &event.kind {
-                        optional(subscription.as_ref(), inputs.get(name), ToThing)?;
+                        optional(subscription.as_deref(), inputs.get(name), ToThing)?;
                     }
                 }
                 if inputs.keys().any(|n| !td.events.contains_key(n)) {
@@ -109,12 +123,13 @@ impl PreparedForm {
         }
     }
 
-    pub fn validate_stop(&self, td: &Interface, input: Option<&Value>) -> Result<()> {
+    pub(super) fn validate_stop(&self, input: Option<&Value>) -> Result<()> {
+        let td = self.description().structure();
         let check = |item: &super::description::InteractionAffordance, value: Option<&Value>| {
             let AffordanceKind::Event { cancellation, .. } = &item.kind else {
                 return Err(Failure::InvalidData);
             };
-            optional(cancellation.as_ref(), value, Direction::ToThing)
+            optional(cancellation.as_deref(), value, Direction::ToThing)
         };
         match self.key.op {
             Operation::UnsubscribeEvent => check(
@@ -135,67 +150,77 @@ impl PreparedForm {
                 }
                 Ok(())
             }
-            _ if input.is_none() => Ok(()),
+            Operation::UnobserveProperty | Operation::UnobserveAllProperties if input.is_none() => {
+                Ok(())
+            }
             _ => Err(Failure::InvalidData),
         }
     }
 
-    pub fn response(&self, additional: Option<usize>) -> ResponseId {
+    pub fn response(&self, additional: Option<usize>) -> Result<ResponseId> {
         let branch = match additional {
             None => Branch::Primary,
             Some(index) => Branch::Additional {
                 index,
-                success: self.form.additional[index].success,
+                success: self
+                    .form()
+                    .additional
+                    .get(index)
+                    .ok_or(Failure::InvalidData)?
+                    .success,
             },
         };
-        ResponseId {
-            form: self.form.index,
+        Ok(ResponseId {
+            td: self.td.clone(),
+            slot: self.slot,
+            key: self.key.clone(),
             branch,
-        }
+        })
     }
 
-    /// A mapping recognizes the branch before collecting the body. Preserve
-    /// that evidence on collection, decoding and validation errors.
-    pub fn reply(
+    /// Decode under the selected branch. The Engine applies operation-specific
+    /// checks once it sees the outcome kind, including native adapter results.
+    pub fn decode_reply(
         &self,
-        td: &Interface,
-        payload: Payload<'_>,
         additional: Option<usize>,
         bytes: Result<Option<&[u8]>>,
     ) -> Outcome<Reply> {
-        let response = self.response(additional);
-        let repr = additional.map_or(&self.primary, |i| &self.additional[i]);
+        let response = self.response(additional).map_err(Error::accepted)?;
+        let repr = match additional {
+            None => &self.primary,
+            Some(i) => self
+                .additional
+                .get(i)
+                .ok_or_else(|| response.failed(Failure::InvalidData))?,
+        };
         let value = bytes
             .and_then(|body| body.map(|b| repr.decode(b)).transpose())
             .map_err(|cause| response.failed(cause))?;
-        let reply = Reply { response, value };
-        self.validate_reply(td, payload, &reply)
-            .map_err(|cause| response.failed(cause))?;
-        Ok(reply)
+        Ok(Reply { response, value })
     }
 
-    pub fn validate_reply(
-        &self,
-        td: &Interface,
-        payload: Payload<'_>,
-        reply: &Reply,
-    ) -> Result<()> {
-        if reply.response.form != self.form.index {
+    pub(super) fn validate_reply(&self, payload: Payload<'_>, reply: &Reply) -> Result<()> {
+        let td = self.td.structure();
+        if !self.td.same(&reply.response.td)
+            || self.key != reply.response.key
+            || reply.response.slot != self.slot
+        {
             return Err(Failure::InvalidData);
         }
         let value = reply.value.as_ref();
         match reply.response.branch {
             Branch::Additional { index, success } => {
-                let alternative = self
-                    .form
-                    .additional
-                    .get(index)
-                    .ok_or(Failure::InvalidData)?;
+                let form = self.form();
+                let alternative = form.additional.get(index).ok_or(Failure::InvalidData)?;
                 if alternative.success != success {
                     return Err(Failure::InvalidData);
                 }
                 if let Some(name) = &alternative.schema {
-                    optional(Some(&td.schemas[name]), value, Direction::FromThing)?;
+                    optional(
+                        Some(td.schemas.get(name).ok_or(Failure::InvalidDescription)?),
+                        value,
+                        Direction::FromThing,
+                    )?;
                 } else if let Payload::Finished(request) = payload {
                     self.check_output(td, request, value)?;
                 }
@@ -216,16 +241,16 @@ impl PreparedForm {
         Ok(())
     }
 
-    fn check_action_output(&self, td: &Interface, value: Option<&Value>) -> Result<()> {
+    fn check_action_output(&self, td: &Structure, value: Option<&Value>) -> Result<()> {
         let Some(AffordanceKind::Action { output, .. }) =
             td.interaction(&self.key).map(|i| &i.kind)
         else {
             return Err(Failure::InvalidData);
         };
-        optional(output.as_ref(), value, Direction::FromThing)
+        optional(output.as_deref(), value, Direction::FromThing)
     }
 
-    fn check_output(&self, td: &Interface, request: &Request, value: Option<&Value>) -> Result<()> {
+    fn check_output(&self, td: &Structure, request: &Request, value: Option<&Value>) -> Result<()> {
         use Direction::FromThing;
         match request {
             Request::Read(name) => optional(Some(td.property(name)?), value, FromThing),
@@ -253,7 +278,7 @@ impl PreparedForm {
 }
 
 #[derive(Clone, Copy)]
-pub enum Payload<'a> {
+pub(super) enum Payload<'a> {
     Finished(&'a Request),
     Acknowledgement,
     Query(Option<&'a Status>),
@@ -273,7 +298,7 @@ pub enum Chunk {
     End,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Validation {
     Incomplete,
     Complete,
@@ -282,7 +307,6 @@ pub enum Validation {
 
 pub struct Stream {
     call: runtime::Exchange,
-    peer: runtime::Peer,
     body: Box<dyn Body>,
     response: ResponseId,
     validation: Validation,
@@ -291,24 +315,21 @@ pub struct Stream {
 impl Stream {
     pub fn new(
         call: runtime::Exchange,
-        peer: runtime::Peer,
         body: Box<dyn Body>,
         additional: Option<usize>,
     ) -> Outcome<Self> {
-        let response = call.path.response(additional);
-        call.disclose(&peer)
-            .map_err(|cause| response.failed(cause))?;
+        let response = call.path.response(additional).map_err(Error::accepted)?;
+        call.owner.check().map_err(|cause| response.failed(cause))?;
         Ok(Self {
             call,
-            peer,
             body,
             response,
             validation: Validation::Incomplete,
         })
     }
 
-    pub fn response(&self) -> ResponseId {
-        self.response
+    pub fn response(&self) -> &ResponseId {
+        &self.response
     }
     pub fn validation(&self) -> Validation {
         self.validation
@@ -322,7 +343,7 @@ impl Stream {
         }
         // Disclosure is accepted before the adapter writes to caller memory.
         self.call
-            .disclose(&self.peer)
+            .admit()
             .map_err(|cause| self.response.failed(cause))?;
         // An interrupted read cannot certify the rest of the body.
         self.validation = Validation::Failed(Failure::Cancelled);
@@ -330,6 +351,10 @@ impl Stream {
             self.validation = Validation::Failed(cause);
             self.response.failed(cause)
         })?;
+        if matches!(chunk,Chunk::Bytes(n) if n>into.len()) {
+            self.validation = Validation::Failed(Failure::InvalidData);
+            return Err(self.response.failed(Failure::InvalidData));
+        }
         self.validation = match chunk {
             Chunk::End => Validation::Complete,
             Chunk::Bytes(_) => Validation::Incomplete,

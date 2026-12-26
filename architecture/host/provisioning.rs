@@ -1,6 +1,6 @@
 //! Runs wherever a complete TD and target tools are available. A board
 //! package supplies the translation and an emitter for its own storage.
-use super::description::{Form, Interface};
+use super::description::Form;
 use super::*;
 use crate::provisioned::{Image, Route};
 use crate::{FormOp, Role};
@@ -9,43 +9,22 @@ use crate::{FormOp, Role};
 /// description supplies endpoints, extension vocabulary and referenced terms.
 pub struct Input<'a> {
     pub role: Role,
-    pub td: &'a ThingDescription,
     pub key: &'a Key,
-    pub form: &'a Form,
-}
-
-impl<'a> Input<'a> {
-    fn declaration(&self) -> FormOp<'a> {
-        FormOp {
-            name: self.key.name.as_deref(),
-            op: self.key.op,
-            form: self.form.index,
-        }
-    }
+    pub form: Form<'a>,
 }
 
 /// The board's toolchain chooses the concrete Code used by its Client or
 /// Server. It can combine native bindings in a private enum. None declines
 /// an alternative. Use references to key slots, never copied credentials.
 pub trait Translator {
-    type Checks;
-    type Security;
     type Code;
 
-    fn schemas(&self, input: &Input<'_>) -> Result<Option<Self::Checks>>;
-    fn security(
-        &self,
-        input: &Input<'_>,
-        definitions: &Interface,
-        requirements: &[Name],
-    ) -> Result<Option<Self::Security>>;
-    fn translate(
-        &self,
-        input: &Input<'_>,
-        checks: Self::Checks,
-        security: Self::Security,
-    ) -> Result<Option<Self::Code>>;
+    /// Qualify the complete operation including schemas, security alternatives
+    /// and facilities before translating. Retain target key slots privately.
+    fn translate(&self, input: Input<'_>) -> Result<Option<Self::Code>>;
     fn continues(&self, code: &Self::Code) -> bool;
+    /// Each accepted control must work together with all other accepted
+    /// controls of this start. Encode any joint profile in the typed Code.
     fn connects(&self, start: &Self::Code, control: &Self::Code) -> bool;
 }
 
@@ -73,31 +52,16 @@ pub fn generate<'a, T: Translator>(
     role: Role,
     target: &T,
 ) -> Result<Compiled<'a, T::Code>> {
-    let interface = td.interface();
-    // Snapshot the complete contract before any target-specific filtering.
-    let declarations = interface.declarations().collect();
+    // Snapshot every declaration before any target-specific filtering.
+    let declarations = td
+        .operations()
+        .map(|(key, form)| form.declaration(key.op))
+        .collect();
     let mut routes = vec![];
-    for (key, forms) in interface.operations() {
-        for form in forms {
-            let input = Input {
-                role,
-                td,
-                key,
-                form,
-            };
-            let Some(checks) = target.schemas(&input)? else {
-                continue;
-            };
-            let Some(security) =
-                target.security(&input, interface, interface.requirements(form))?
-            else {
-                continue;
-            };
-            let Some(code) = target.translate(&input, checks, security)? else {
-                continue;
-            };
+    for (key, form) in td.operations() {
+        if let Some(code) = target.translate(Input { role, key, form })? {
             routes.push(Route {
-                declaration: input.declaration(),
+                declaration: form.declaration(key.op),
                 continues: target.continues(&code),
                 code,
             });
