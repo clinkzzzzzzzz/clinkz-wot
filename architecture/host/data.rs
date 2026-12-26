@@ -89,9 +89,9 @@ impl Schema {
             }
             return Ok(());
         }
-        todo!(
-            "evaluate TD data constraints and directional member rules, allowing additional returned fields"
-        )
+        // Other TD constraints require the unfinished evaluator. Never
+        // disclose or generate data on an approximate schema match.
+        Err(Failure::Unsupported)
     }
 }
 

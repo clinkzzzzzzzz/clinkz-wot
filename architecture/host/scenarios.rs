@@ -557,8 +557,10 @@ impl Job for Listener {
         &'a self,
         _: &'a Peer,
         path: &'a PreparedForm,
-        _: Options,
+        options: Options,
     ) -> BoxFuture<'a, Result<QueryResult>> {
+        assert!(options.variables["id"] == text("detail"));
+        assert!(options.deadline > Instant::now());
         self.handler_calls.fetch_add(1, SeqCst);
         Box::pin(async move {
             Ok(QueryResult {
@@ -622,7 +624,7 @@ fn reject_wrong_control_before_handler_and_pass_current_peer() {
         .build();
     let td = td(&[
         (action(), &[], "invoke"),
-        (action(), &[QueryAction], "query"),
+        (action(), &[QueryAction], "query/{id}"),
         (action(), &[CancelAction], "cancel"),
     ]);
     let _exposed = ready(svc.producer().unwrap().expose(td, Arc::new(BehaviorProbe))).unwrap();
@@ -657,6 +659,19 @@ fn reject_wrong_control_before_handler_and_pass_current_peer() {
             assert_eq!(listener.handler_calls.load(SeqCst), 1);
         }
     }
+
+    let mut args = options();
+    args.variables.insert("id".into(), text("detail"));
+    assert!(
+        ready(route(QueryAction).dispatch(
+            peer(),
+            Incoming::Query(listener.clone()),
+            args,
+            Box::new(Return)
+        ))
+        .is_ok()
+    );
+    assert_eq!(listener.handler_calls.load(SeqCst), 2);
 }
 
 #[test]
@@ -1006,6 +1021,18 @@ fn reachable_body_credentials_are_declined_before_ordinary_validation() {
     };
     parameters.insert("in".into(), text("body"));
     parameters.insert("name".into(), text("/key"));
+    // Under the protected alternative the wire mapper would insert /key.
+    // The other Form uses a header and requires only the ordinary command.
+    let mut object = string();
+    object.terms = Map::from([
+        ("type".into(), text("object")),
+        ("required".into(), Value::Array(vec![text("command")])),
+    ]);
+    object.properties.insert("command".into(), string());
+    let AffordanceKind::Action { input, .. } = &mut s.actions.get_mut("x").unwrap().kind else {
+        panic!()
+    };
+    *input = Some(Arc::new(object));
     s.forms[1].declared_security = Some(vec!["user".into()]);
     let svc = Builder::new(vec![])
         .client(Client(true, |f: &Family<'_>| {
@@ -1023,6 +1050,19 @@ fn reachable_body_credentials_are_declined_before_ordinary_validation() {
             .href(),
         "header"
     );
+    let attempt = |fields| {
+        ready(thing.execute(
+            Request::Invoke {
+                action: "x".into(),
+                input: Some(Value::Object(fields)),
+            },
+            options(),
+        ))
+    };
+    let mut fields = Map::from([("command".into(), text("on"))]);
+    assert!(attempt(fields.clone()).is_ok());
+    fields.insert("key".into(), text("collision"));
+    assert_eq!(attempt(fields).err().unwrap().dispatch, Dispatch::Excluded);
     assert!(matches!(
         svc.producer()
             .unwrap()
@@ -1144,4 +1184,91 @@ fn shutdown_polls_the_shared_driver_and_never_rejoins_completed_services() {
     }
     assert_eq!(ready(server.shutdown()), Err(Failure::Cleanup));
     ready(server.shutdown()).unwrap();
+}
+
+#[test]
+fn invalid_additional_acknowledgement_preserves_only_independent_live_control() {
+    struct Adapter;
+    struct JobControl;
+    impl ActionControl for JobControl {
+        fn query(&self, _: Exchange) -> BoxFuture<'_, Outcome<QueryResult>> {
+            unreachable!()
+        }
+        fn cancel(&self, _: Exchange) -> BoxFuture<'_, Outcome<Reply>> {
+            unreachable!()
+        }
+    }
+    impl ClientBinding for Adapter {
+        fn qualify(self: Arc<Self>, _: Family<'_>) -> Result<Option<Arc<dyn ClientMethod>>> {
+            Ok(Some(self))
+        }
+    }
+    impl ClientMethod for Adapter {
+        fn start<'a>(&'a self, c: Exchange, _: &'a Request) -> BoxFuture<'a, Outcome<Started>> {
+            Box::pin(async move {
+                c.admit().map_err(Error::before)?;
+                let reply = Reply {
+                    response: c.path().response(Some(0)).unwrap(),
+                    value: Some(Value::Bool(false)),
+                };
+                let control = if c.path().form().href() == "dependent" {
+                    Control::WithAcknowledgement(Box::new(JobControl))
+                } else {
+                    Control::Independent(Box::new(JobControl))
+                };
+                yield_once().await;
+                Ok(Started::Accepted {
+                    acknowledgement: Ok(reply),
+                    control: Some(control),
+                })
+            })
+        }
+    }
+    let service = Builder::new(vec![]).client(Adapter).build();
+    for kind in ["independent", "dependent", "retired"] {
+        let mut td = td(&[(action(), &[], kind), (action(), &[QueryAction], "query")]);
+        let structure = Arc::get_mut(&mut Arc::get_mut(&mut td.0).unwrap().structure).unwrap();
+        structure.schemas.insert("ack".into(), string());
+        let alt = &mut structure.forms[0].additional[0];
+        alt.success = true;
+        alt.schema = Some("ack".into());
+        let mut thing = service.consumer().unwrap().consume(td).unwrap();
+        let retire = thing.revoker();
+        let mut submitted = std::pin::pin!(thing.execute(
+            Request::Invoke {
+                action: "x".into(),
+                input: None
+            },
+            options()
+        ));
+        assert!(poll(submitted.as_mut()).is_pending());
+        if kind == "retired" {
+            retire.revoke();
+        }
+        let outcome = ready(submitted);
+        let error = match kind {
+            "independent" => {
+                let Ok(Response::Recovery { failure, .. }) = outcome else {
+                    panic!()
+                };
+                failure
+            }
+            _ => outcome.err().unwrap(),
+        };
+        assert_eq!(
+            error.cause,
+            if kind == "retired" {
+                Failure::Retired
+            } else {
+                Failure::InvalidData
+            }
+        );
+        assert_eq!(
+            error.response.unwrap().branch(),
+            Branch::Additional {
+                index: 0,
+                success: true
+            }
+        );
+    }
 }

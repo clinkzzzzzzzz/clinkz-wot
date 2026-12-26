@@ -435,7 +435,7 @@ impl ThingDescription {
 pub struct Fixed {
     pub(super) td: ThingDescription,
     values: BTreeMap<Scope, Map<Value>>,
-    pub(super) required: BTreeMap<Key, std::collections::BTreeSet<(Scope, Name)>>,
+    required: BTreeMap<Key, std::collections::BTreeSet<(Scope, Name)>>,
 }
 
 impl Fixed {
@@ -468,6 +468,10 @@ impl Fixed {
         self.required.entry(key).or_default().insert((scope, name));
         Ok(())
     }
+    pub fn requirements(&self, key: &Key) -> impl Iterator<Item = &(Scope, Name)> {
+        self.required.get(key).into_iter().flatten()
+    }
+
     pub fn get(&self, scope: &Scope, name: &str) -> Option<&Value> {
         self.values.get(scope)?.get(name)
     }
@@ -556,7 +560,7 @@ impl Draft {
 /// A new deployment-relative endpoint has no inherited absolute target.
 struct Derivation {
     partial: Map<Value>,
-    origins: Map<Provenance>,
+    origins: Map<Vec<Provenance>>, // more than one constraint can survive a merge
 }
 struct Provenance {
     source: Option<Name>,
@@ -610,8 +614,10 @@ impl Processor {
     }
 
     fn check_derivation(&self, inherited: &Derivation, completed: &ThingDescription) -> Result<()> {
-        for (pointer, origin) in &inherited.origins {
-            self.compare_meaning(pointer, origin, completed)?;
+        for (pointer, origins) in &inherited.origins {
+            for origin in origins {
+                self.compare_meaning(pointer, origin, completed)?;
+            }
         }
         todo!(
             "preserve required model constraints, contexts and security across edits and composition"

@@ -282,11 +282,16 @@ impl HttpService for Method {
             let body = match step {
                 0 => Ok(None),
                 2 => Ok(Some(b"invalid".to_vec())),
+                6 => Err(Failure::Denied),
                 _ => Err(Failure::Transport),
             };
             Ok(HttpReply {
                 accepted: true,
-                status_resource: Some(uri.into()),
+                status_resource: Some(if step == 5 {
+                    Location::WithBody(uri.into())
+                } else {
+                    Location::Independent(uri.into())
+                }),
                 alternative: None,
                 body,
             })
@@ -397,7 +402,12 @@ fn recovery_requires_independent_evidence_and_live_authority() {
         assert!(status.reply.value == Some(v(&format!("http://example.invalid/j/{step}"))));
         recovered.push(invocation);
     }
-    for cause in [Failure::Denied, Failure::Transport] {
+    for cause in [
+        Failure::Denied,
+        Failure::Transport,
+        Failure::Transport,
+        Failure::Denied,
+    ] {
         assert_eq!(invoke().err().unwrap().cause, cause);
     }
     revoke.revoke();

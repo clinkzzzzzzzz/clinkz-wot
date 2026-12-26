@@ -41,6 +41,7 @@ impl Offer {
         path: &PreparedForm,
         behavior: &dyn Behavior,
         sources: &mut BTreeMap<Scope, Vec<Name>>,
+        mut step: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
         let answers = behavior.answers(path).ok_or(Failure::Unsupported)?;
         let op = path.key().op;
@@ -58,11 +59,13 @@ impl Offer {
             );
             let td = path.description();
             let members = if event { td.events() } else { td.properties() };
-            for (member, item) in members {
-                if !path.declaration().delivers(member, event)
-                    || matches!(&item.kind,description::AffordanceKind::Property{schema,..} if schema.write_only)
+            let mut include = |member: &Name,
+                               item: &description::InteractionAffordance|
+             -> Result<()> {
+                step()?;
+                if matches!(&item.kind,description::AffordanceKind::Property{schema,..} if schema.write_only)
                 {
-                    continue;
+                    return Ok(());
                 }
                 let scope = if event {
                     Scope::Event(member.clone())
@@ -84,6 +87,17 @@ impl Offer {
                     }
                 };
                 offer.sources.insert(member.clone(), names.clone());
+                Ok(())
+            };
+            if let Some(member) = &path.key().name {
+                include(
+                    member,
+                    members.get(member).ok_or(Failure::InvalidDescription)?,
+                )?;
+            } else {
+                for (member, item) in members {
+                    include(member, item)?;
+                }
             }
         }
         Ok(offer)

@@ -64,10 +64,18 @@ pub enum HttpPayload {
     Members { variable: Name, value: Name },
 }
 
+/// Resolve against the actual response URI. Independent requires authenticated
+/// association with this request, a permitted audience and intact evidence
+/// even when the body fails. The profile must agree separately.
+pub enum Location {
+    Independent(Name),
+    WithBody(Name),
+}
+
 pub struct HttpReply {
     pub accepted: bool,
-    pub status_resource: Option<Name>, // resolved against actual response URI
-    pub alternative: Option<usize>,    // classified before collecting the body
+    pub status_resource: Option<Location>,
+    pub alternative: Option<usize>, // classified before collecting the body
     pub body: Result<Option<Vec<u8>>>,
 }
 
@@ -113,7 +121,20 @@ fn method(path: &PreparedForm) -> Result<Option<Name>> {
         return Ok(None);
     };
     match f.expanded().get("http://www.w3.org/2011/http#methodName") {
-        Some(Value::Text(name)) if f.operations.len() == 1 => Ok(Some(name.clone())),
+        Some(Value::Text(name)) if f.operations.len() == 1 => {
+            if matches!(name.as_ref(), "GET" | "HEAD")
+                && matches!(
+                    path.key().op,
+                    Operation::WriteProperty
+                        | Operation::WriteMultipleProperties
+                        | Operation::WriteAllProperties
+                        | Operation::InvokeAction
+                )
+            {
+                return Ok(None);
+            }
+            Ok(Some(name.clone()))
+        }
         None => Ok(Some(default)),
         _ => Err(Failure::InvalidDescription),
     }
@@ -149,7 +170,15 @@ impl<P: Pool + 'static> ClientBinding for Http<P> {
                 ("GET", Some(name)) if family.start.form().variables().contains(&name) => {
                     let (scope, schema) =
                         family.start.description().variable(&Scope::Thing, &name)?;
-                    if family.fixed.get(&scope, &name).is_some() || !schema.plain_string() {
+                    if family.fixed.get(&scope, &name).is_some()
+                        || !schema.plain_string()
+                        || family
+                            .start
+                            .description()
+                            .properties()
+                            .keys()
+                            .any(|n| n.is_empty() || n.contains(','))
+                    {
                         return Ok(None);
                     }
                     Some(name)
@@ -250,11 +279,18 @@ impl ClientMethod for HttpMethod {
             if matches!(id.branch(), Branch::Additional { success: false, .. }) {
                 return Err(id.failed(Failure::InvalidData));
             }
-            let (Some(profile), Some(uri)) = (&self.actions, reply.status_resource) else {
+            let (Some(profile), Some(location)) = (&self.actions, reply.status_resource) else {
                 return Err(decoded
                     .err()
                     .unwrap_or_else(|| id.failed(Failure::InvalidData)));
             };
+            let (uri, independent) = match location {
+                Location::Independent(uri) => (uri, true),
+                Location::WithBody(uri) => (uri, false),
+            };
+            if !independent && let Err(failure) = &decoded {
+                return Err(failure.clone());
+            }
             let control = profile
                 .clone()
                 .retain(
@@ -266,7 +302,10 @@ impl ClientMethod for HttpMethod {
                 .map_err(|cause| id.failed(cause))?;
             Ok(Started::Accepted {
                 acknowledgement: decoded,
-                control: Some(control),
+                control: Some(match control {
+                    Control::Independent(c) if !independent => Control::WithAcknowledgement(c),
+                    control => control,
+                }),
             })
         })
     }

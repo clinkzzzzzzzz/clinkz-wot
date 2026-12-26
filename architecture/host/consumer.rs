@@ -180,7 +180,14 @@ impl ConsumedThing {
                 self.owner.check().map_err(|e| evidence.failed(e))?;
                 match (checked, control) {
                     (Err(failure), Some(Control::Independent(handle)))
-                        if !method.controls.is_empty() =>
+                        if !method.controls.is_empty()
+                            && matches!(
+                                failure.cause,
+                                Failure::InvalidData
+                                    | Failure::Transport
+                                    | Failure::Deadline
+                                    | Failure::Capacity
+                            ) =>
                     {
                         Ok(Response::Recovery {
                             failure,

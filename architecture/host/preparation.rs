@@ -265,11 +265,9 @@ impl Consumer {
             return Ok(None);
         };
         for path in std::iter::once(start).chain(controls.iter().map(AsRef::as_ref)) {
-            if let Some(required) = fixed.required.get(&path.key) {
-                for (scope, name) in required {
-                    if !client.confines(path, scope, name, fixed.get(scope, name).unwrap())? {
-                        return Ok(None);
-                    }
+            for (scope, name) in fixed.requirements(&path.key) {
+                if !client.confines(path, scope, name, fixed.get(scope, name).unwrap())? {
+                    return Ok(None);
                 }
             }
         }
@@ -308,7 +306,7 @@ impl Producer {
                 return Err(Failure::Unsupported);
             }
             let path = self.preparation.path(td, key, form.slot);
-            let offer = Offer::for_path(&path, behavior.as_ref(), &mut sources)
+            let offer = Offer::for_path(&path, behavior.as_ref(), &mut sources, || budget.step())
                 .inspect_err(|&e| report(Obligation::Behavior, e))?;
             let mut candidates = vec![];
             for binding in &self.bindings {

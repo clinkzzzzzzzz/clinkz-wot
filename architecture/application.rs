@@ -9,7 +9,7 @@ use wot::host::{
     binding::{Answers, Codec, PreparedForm},
     consumer::Response,
     description::{self, Choices, Discovery, Draft},
-    preparation::PreparedConsumer,
+    preparation::{Installed, PreparedConsumer},
     producer::Handled,
 };
 use wot::{Failure, Operation};
@@ -74,9 +74,9 @@ pub async fn use_thing(
     options: impl Fn() -> Options,
 ) -> Outcome<(Reply, Option<Outcome<Reply>>)> {
     let thing = consumer.consume(td).map_err(Error::before)?;
-    let level = Name::from("level");
+    let mode = Name::from("mode");
     let ack = thing
-        .write(level.clone(), Value::Number("42".into()), options())
+        .write(mode.clone(), Value::Text("eco".into()), options())
         .await?;
     if matches!(
         ack.response.branch(),
@@ -84,7 +84,7 @@ pub async fn use_thing(
     ) {
         return Ok((ack, None));
     }
-    Ok((ack, Some(thing.read(level, options()).await)))
+    Ok((ack, Some(thing.read(mode, options()).await)))
 }
 
 pub async fn read_selected(
@@ -113,14 +113,37 @@ pub async fn hand_off(
     Ok((revoker, response))
 }
 
+/// A damaged acknowledgement is operationally significant even if the
+/// application can safely inspect the job. Preserve the handle on query failure.
+pub async fn inspect_recovery(
+    response: &Response,
+    options: impl FnOnce(&Installed) -> Options,
+) -> Option<(&Error, Outcome<wot::host::QueryResult>)> {
+    let Response::Recovery {
+        failure,
+        invocation,
+    } = response
+    else {
+        return None;
+    };
+    let query = match invocation.query_path() {
+        Some(path) => invocation.query(options(path)).await,
+        None => Err(Error::before(Failure::Unsupported)),
+    };
+    Some((failure, query))
+}
+
 pub async fn control(
     job: &wot::host::Invocation,
-    options: impl Fn() -> Options,
+    options: impl Fn(&Installed) -> Options,
 ) -> Outcome<(wot::host::QueryResult, Option<Outcome<Reply>>)> {
-    let query = job.query(options()).await?;
-    let cancellation = match &query.status {
-        Some(s) if s.state == wot::ActionState::Pending && job.can_cancel() => {
-            Some(job.cancel(options()).await)
+    let path = job
+        .query_path()
+        .ok_or_else(|| Error::before(Failure::Unsupported))?;
+    let query = job.query(options(path)).await?;
+    let cancellation = match (&query.status, job.cancel_path()) {
+        (Some(s), Some(path)) if s.state == wot::ActionState::Pending => {
+            Some(job.cancel(options(path)).await)
         }
         _ => None,
     };
