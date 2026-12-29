@@ -18,14 +18,13 @@ pub async fn read<B: Client>(
     property: &str,
     output: &mut [u8],
 ) -> Outcome<Update> {
-    // Keep native scratch and application destination distinct. The driver
+    // Keep native storage and application destination distinct. The driver
     // may return its own packet. Copy before dropping that view's owner.
     let mut receive = [0; 128];
-    let mut scratch = [0; 128];
     let buffers = Buffers {
         input: &[],
         output: &mut receive,
-        scratch: &mut scratch,
+        scratch: &mut [],
     };
     thing
         .read(property, buffers, |response, bytes| {
@@ -50,4 +49,16 @@ pub fn expose<'a, S: Server<'a>, A: Behavior<S::Code, S::Peer, S::Continuation>>
     app: A,
 ) -> Result<ExposedThing<'a, S, A, 2>, Failure> {
     ExposedThing::install(plan, server, app)
+}
+
+/// Choose a provisioned interface at runtime and borrow an application
+/// service. This concrete use forces target compilation of the entire read.
+pub async fn meter(
+    stored: &adapters::meter::Stored,
+    port: &dyn adapters::meter::Port,
+    output: &mut [u8],
+) -> Outcome<Update> {
+    let client = adapters::meter::Driver(port);
+    let thing = attach(stored.plan(), &client, ()).map_err(wot::Error::before)?;
+    read(&thing, "x", output).await
 }

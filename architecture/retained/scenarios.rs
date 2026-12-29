@@ -738,22 +738,20 @@ fn provisioning_counts_declined_alternatives_and_default_controls() {
         provisioning::prepare(&fixed, Role::Producer, &Board, 100),
         Err(Failure::Unsupported)
     ));
-    let mut image = code.plan();
-    code.verify(&fixed, Role::Consumer, &image).unwrap();
+    let mut plan = code.plan();
+    code.verify(&fixed, Role::Consumer, &plan).unwrap();
     // Removing a declined Form from the declarations escapes route-only checks.
-    image.declarations = &image.declarations[1..];
-    image
-        .qualify(Role::Consumer, |_| true, |_, _| true)
+    plan.declarations = &plan.declarations[1..];
+    plan.qualify(Role::Consumer, |_| Ok(()), |_, _| true)
         .unwrap();
     assert_eq!(
-        code.verify(&fixed, Role::Consumer, &image),
+        code.verify(&fixed, Role::Consumer, &plan),
         Err(Failure::InvalidDescription)
     );
-    let mut image = code.plan();
-    image.routes = &image.routes[..1];
+    let mut plan = code.plan();
+    plan.routes = &plan.routes[..1];
     assert!(
-        image
-            .qualify(Role::Consumer, |_| true, |_, _| true)
+        plan.qualify(Role::Consumer, |_| Ok(()), |_, _| true)
             .is_err()
     );
 }
@@ -937,8 +935,8 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         type Code = Operation;
         type Peer = ();
         type Work<'a> = Work;
-        fn supports(&self, _: &(), _: &crate::plan::Route<'_, Operation>) -> bool {
-            true
+        fn supports(&self, _: &(), _: &crate::plan::Route<'_, Operation>) -> Result<()> {
+            Ok(())
         }
         fn connects(&self, _: &(), _: &Operation, _: &Operation) -> bool {
             true
@@ -1305,4 +1303,85 @@ fn invalid_additional_acknowledgement_preserves_only_independent_live_control() 
             }
         );
     }
+}
+
+#[test]
+fn emitted_consumer_search_qualifies_controls_together_and_obeys_the_budget() {
+    struct Joint;
+    impl provisioning::Translator for Joint {
+        type Code = Operation;
+        fn translate(&self, input: provisioning::Input<'_>) -> Result<Option<Operation>> {
+            let f = input.family.unwrap();
+            let [q, c] = f.controls else { panic!() };
+            if q.form().href() == "unused" {
+                return Err(Failure::Denied);
+            }
+            Ok((q.form().href() == "q2" && c.form().href() == "c").then_some(input.path.key().op))
+        }
+        fn answers(&self, op: &Operation) -> Answers {
+            if *op == InvokeAction {
+                Answers::Continue
+            } else {
+                Answers::Finish
+            }
+        }
+        fn connects(&self, start: &Operation, control: &Operation) -> bool {
+            start.controls().contains(control)
+        }
+    }
+    let target = td(&[
+        (action(), &[], "start"),
+        (action(), &[QueryAction], "q1"),
+        (action(), &[QueryAction], "q2"),
+        (action(), &[CancelAction], "c"),
+        (action(), &[QueryAction], "unused"),
+    ])
+    .fixed();
+    assert!(matches!(
+        provisioning::prepare(&target, Role::Consumer, &Joint, 1),
+        Err(Failure::Capacity)
+    ));
+    let compiled = provisioning::prepare(&target, Role::Consumer, &Joint, 100).unwrap();
+    let plan = compiled.plan();
+    assert_eq!(plan.declarations.len(), 5);
+    assert!(plan.routes.iter().map(|r| r.declaration.form).eq([0, 2, 3]));
+}
+
+#[test]
+fn a_foreign_error_cannot_supply_a_response_to_a_new_attachment() {
+    struct Misdirected(ResponseId);
+    impl ClientBinding for Misdirected {
+        fn qualify(self: Arc<Self>, _: Family<'_>) -> Result<Option<Arc<dyn ClientMethod>>> {
+            Ok(Some(self))
+        }
+    }
+    impl ClientMethod for Misdirected {
+        fn start<'a>(&'a self, _: Exchange, _: &'a Request) -> BoxFuture<'a, Outcome<Started>> {
+            Box::pin(async { Err(self.0.failed(Failure::Transport)) })
+        }
+    }
+    let old = consumer_service();
+    let previous = old
+        .consumer()
+        .unwrap()
+        .consume(td(&[(action(), &[], "a")]))
+        .unwrap();
+    let id = previous
+        .selected(&Key::named(InvokeAction, "x".into()))
+        .unwrap()
+        .path
+        .response(None)
+        .unwrap();
+    let current = Builder::new(vec![]).client(Misdirected(id)).build();
+    let other = current
+        .consumer()
+        .unwrap()
+        .consume(td(&[(action(), &[], "a")]))
+        .unwrap();
+    let error = invoke(&other).err().unwrap();
+    assert_eq!(
+        (error.dispatch, error.cause),
+        (Dispatch::Accepted, Failure::InvalidData)
+    );
+    assert!(error.response.is_none());
 }

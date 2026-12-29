@@ -164,7 +164,7 @@ pub trait Client {
     type Work<'a>: Exchange
     where
         Self: 'a;
-    fn supports(&self, peer: &Self::Peer, route: &Route<'_, Self::Code>) -> bool;
+    fn supports(&self, peer: &Self::Peer, route: &Route<'_, Self::Code>) -> Result<(), Failure>;
     fn progress(&self) -> crate::Controls {
         crate::Controls::Serial
     }
@@ -475,7 +475,7 @@ pub trait Server<'plan> {
     /// Advance protocol work even when no new request can be accepted.
     /// A separately driven implementation can register its waker here.
     fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Failure>>;
-    fn supports(&self, route: &Route<'_, Self::Code>) -> bool;
+    fn supports(&self, route: &Route<'_, Self::Code>) -> Result<(), Failure>;
     /// Same universal correlation promise as Client::connects.
     fn connects(&self, _start: &Self::Code, _control: &Self::Code) -> bool {
         false
@@ -495,8 +495,7 @@ pub trait Server<'plan> {
         &mut self,
         original: Self::Reply,
         code: &Self::Code,
-        response: Coordinate,
-        issued: Option<Self::Continuation>,
+        completion: Completion<Self::Continuation>,
         value: &[u8],
     ) -> Outcome<()>;
     /// Validate the source, data and required response support for the
@@ -549,7 +548,7 @@ pub trait Behavior<C, P, T> {
 pub enum IngressError {
     Rejected(Failure),
     Handler(Failure),
-    InvalidReply { selected: Coordinate },
+    InvalidReply { selected: Option<Coordinate> },
     Delivery { selected: Coordinate, error: Error },
 }
 
@@ -588,7 +587,13 @@ impl<'a, S: Server<'a>, A: Behavior<S::Code, S::Peer, S::Continuation>, const N:
         let routes = plan.routes;
         plan.qualify(
             Role::Producer,
-            |r| server.supports(r) && application.answers(r) == Some(r.answers),
+            |r| {
+                server.supports(r)?;
+                if application.answers(r) != Some(r.answers) {
+                    return Err(Failure::Unsupported);
+                }
+                Ok(())
+            },
             |a, b| server.connects(a, b),
         )?;
         server.mount(routes)?;
@@ -653,12 +658,13 @@ impl<'a, S: Server<'a>, A: Behavior<S::Code, S::Peer, S::Continuation>, const N:
             if let Poll::Ready(result) = self.application.poll(&mut request.work, cx, output) {
                 let done = slot.take().unwrap();
                 self.cursor = (index + 1) % N;
+                let completion = result.map_err(IngressError::Handler)?;
                 let Completion {
                     status,
                     response: selected,
                     bytes: len,
-                    issued,
-                } = result.map_err(IngressError::Handler)?;
+                    ref issued,
+                } = completion;
                 let route = &self.routes[done.route];
                 let op = route.declaration.op;
                 let kind = if op == Operation::QueryAction {
@@ -678,15 +684,16 @@ impl<'a, S: Server<'a>, A: Behavior<S::Code, S::Peer, S::Continuation>, const N:
                     || (op.is_control() && issued.is_some())
                     || (status.is_some() && op != Operation::QueryAction)
                 {
-                    return Poll::Ready(Err(IngressError::InvalidReply { selected }));
+                    return Poll::Ready(Err(IngressError::InvalidReply {
+                        selected: route.recognizes(selected).then_some(selected),
+                    }));
                 }
                 return Poll::Ready(
                     self.server
                         .reply(
                             done.reply,
                             &self.routes[done.route].code,
-                            selected,
-                            issued,
+                            completion,
                             &output[..len],
                         )
                         .map_err(|error| IngressError::Delivery {

@@ -424,6 +424,9 @@ impl Stream {
         })
     }
 
+    pub(super) fn belongs_to(&self, owner: &Arc<runtime::Access>) -> bool {
+        Arc::ptr_eq(owner, &self.call.owner)
+    }
     pub fn response(&self) -> &ResponseId {
         &self.response
     }

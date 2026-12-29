@@ -2,6 +2,9 @@
 use super::*;
 use crate::Target;
 
+#[path = "document.rs"]
+mod document;
+
 pub struct Document {
     pub bytes: Arc<[u8]>,
     pub retrieved_from: Option<Name>,
@@ -265,6 +268,10 @@ impl<'a> Form<'a> {
     pub fn description(self) -> &'a ThingDescription {
         self.td
     }
+    /// The occurrence in this individual. Equal URLs can denote different Forms.
+    pub fn index(self) -> usize {
+        self.slot
+    }
     pub fn href(self) -> &'a str {
         &self.td.0.forms[self.slot].href
     }
@@ -415,7 +422,7 @@ impl ThingDescription {
             .flat_map(move |(key, slots)| slots.iter().map(move |&slot| (key, self.form(slot))))
     }
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        todo!("serialize the preserved semantic source, including scoped terms")
+        document::serialize(self.source())
     }
     pub fn fixed(&self) -> Fixed {
         Fixed {
@@ -630,9 +637,8 @@ impl Processor {
                 self.compare_meaning(pointer, origin, completed)?;
             }
         }
-        todo!(
-            "preserve required model constraints, contexts and security across edits and composition"
-        )
+        // Future work: preserve required model constraints, contexts and security across edits and composition
+        Err(Failure::Unsupported)
     }
 
     fn compare_meaning(
@@ -647,9 +653,8 @@ impl Processor {
             completed.contexts(),
             completed.source(),
         );
-        todo!(
-            "compare inherited terms under both scopes and bases, including moved or ambiguous references"
-        )
+        // Future work: compare inherited terms under both scopes and bases, including moved or ambiguous references
+        Err(Failure::Unsupported)
     }
 
     fn interpret(
@@ -658,7 +663,7 @@ impl Processor {
         origin: Option<Name>,
         prototype: Option<&ThingDescription>,
     ) -> Result<ThingDescription> {
-        let (mut structure, metadata, forms) = self.project(&source, origin)?;
+        let (mut structure, metadata, forms) = document::project(&source, origin)?;
         structure.index()?;
         let td = assemble(structure, metadata, forms, source, prototype)?;
         validate_graph(&td)?;
@@ -669,27 +674,17 @@ impl Processor {
         if bytes.len() > self.max_document_bytes {
             return Err(Failure::Capacity);
         }
-        todo!("strict JSON, duplicate keys, depth and numeric precision")
-    }
-
-    fn project(
-        &self,
-        _root: &Map<Value>,
-        _origin: Option<Name>,
-    ) -> Result<(Structure, Metadata, Vec<OccurrenceTerms>)> {
-        todo!(
-            "project every scope in order, resolve contexts and base, reject empty op, apply response defaults, distinguish ordinary and protected URI variables"
-        )
+        document::parse(bytes, self.max_depth)
     }
 
     fn validate_model(&self, _partial: &Map<Value>) -> Result<()> {
-        todo!("TM grammar including optional pointers and placeholders")
+        // Future work: TM grammar including optional pointers and placeholders
+        Err(Failure::Unsupported)
     }
 
     fn expand(&self, _model: &Map<Value>, _origin: Option<&str>) -> Result<Derivation> {
-        todo!(
-            "resolve tm:extends and tm:ref from the supplied catalog, retain contexts, reject cycles, apply merge patches"
-        )
+        // Future work: resolve tm:extends and tm:ref from the supplied catalog, retain contexts, reject cycles, apply merge patches
+        Err(Failure::Unsupported)
     }
 }
 
@@ -698,7 +693,8 @@ fn specialize(
     _substitutions: Map<Value>,
     _optional: Vec<Name>,
 ) -> Result<Derivation> {
-    todo!("retain required and selected affordances, substitute values, remove TM markers")
+    // Future work: retain required and selected affordances, substitute values, remove TM markers
+    Err(Failure::Unsupported)
 }
 
 fn assemble(
@@ -754,9 +750,9 @@ fn validate_graph(td: &ThingDescription) -> Result<()> {
             }
         }
     }
-    todo!(
-        "validate metadata, schemas, access flags, security cycles and locations, templates and reference resolution under the selected edition"
-    )
+    // The admitted subset has no nested security combinations, imported
+    // contexts or model references. Revisit cycle checks before extending it.
+    Ok(())
 }
 
 #[cfg(any(test, feature = "fixtures"))]

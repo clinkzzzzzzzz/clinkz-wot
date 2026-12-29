@@ -168,7 +168,7 @@ pub enum DispatchError {
     Rejected(Failure),
     Handler(Failure),
     InvalidReply {
-        selected: ResponseId,
+        selected: Option<ResponseId>,
         cause: Failure,
     },
     Withheld {
@@ -281,13 +281,13 @@ impl Ingress {
                 .any(|&op| td.operations.contains_key(&path.key.related(op)));
         if missing || !kind.allowed(path.key.op, self.answers, selected.branch()) {
             return Err(InvalidReply {
-                selected,
+                selected: path.owns(&selected).then_some(selected),
                 cause: Failure::InvalidData,
             });
         }
         path.validate_reply(payload, result)
             .map_err(|cause| InvalidReply {
-                selected: selected.clone(),
+                selected: path.owns(&selected).then(|| selected.clone()),
                 cause,
             })?;
         self.owner.check().map_err(|cause| Withheld {

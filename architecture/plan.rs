@@ -54,7 +54,7 @@ impl<C> Plan<'_, C> {
     pub fn qualify(
         &self,
         role: Role,
-        supports: impl Fn(&Route<'_, C>) -> bool,
+        supports: impl Fn(&Route<'_, C>) -> Result<(), Failure>,
         connects: impl Fn(&C, &C) -> bool,
     ) -> Result<(), Failure> {
         if role != self.role {
@@ -75,12 +75,10 @@ impl<C> Plan<'_, C> {
         }
         for (i, route) in routes.iter().enumerate() {
             let op = route.declaration.op;
-            if !route.answers.possible(op)
-                || !declared.clone().any(|op| op == route.declaration)
-                || !supports(route)
-            {
+            if !route.answers.possible(op) || !declared.clone().any(|op| op == route.declaration) {
                 return Err(Failure::Unsupported);
             }
+            supports(route)?;
             // Provision exactly one selected Consumer route per operation.
             if routes[..i]
                 .iter()

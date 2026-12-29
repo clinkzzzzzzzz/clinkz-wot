@@ -21,6 +21,7 @@ use wot::{
 };
 
 mod broker;
+mod equivalence;
 mod publication;
 mod requests;
 mod routing;

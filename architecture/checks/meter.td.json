@@ -1,0 +1,21 @@
+{
+  "@context": "https://www.w3.org/2022/wot/td/v1.1",
+  "title": "Meter",
+  "securityDefinitions": {
+    "local": {"scheme": "nosec"},
+    "key": {"scheme": "apikey", "in": "header", "name": "X-Meter-Key"}
+  },
+  "security": "local",
+  "schemaDefinitions": {"problem": {"type": "string"}},
+  "uriVariables": {"id": {"type": "string"}},
+  "properties": {
+    "x": {
+      "type": "string", "unit": "C", "readOnly": true,
+      "uriVariables": {"id": {"type": "string"}},
+      "forms": [
+        {"href": "/a/{id}", "security": "key", "additionalResponses": [{"schema": "problem"}]},
+        {"href": "/b/{id}", "security": "key", "additionalResponses": [{"schema": "problem"}]}
+      ]
+    }
+  }
+}

@@ -9,3 +9,4 @@ path = "../firmware.rs"
 
 [dependencies]
 wot = { path = "../..", default-features = false }
+adapters = { path = "../bindings", default-features = false }

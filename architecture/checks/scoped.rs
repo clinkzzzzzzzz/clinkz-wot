@@ -1,4 +1,4 @@
-//! Public provisioned interfaces on the host. Native tokens and authenticated
+//! Scoped interfaces in a test process. Native tokens and authenticated
 //! peer facts are simulated. Driver storage here is separate from handler slots.
 use std::{
     collections::VecDeque,
@@ -38,6 +38,7 @@ fn route(d: FormOp<'static>) -> Route<'static, Operation> {
 struct Driver {
     next: usize,
     driven: usize,
+    mounted: usize,
     replies: Vec<usize>,
     incoming: VecDeque<(usize, u8, Option<usize>)>, // route, verified peer, job
     job: Option<(usize, u8, u8)>, // fresh native ID, peer, application continuation
@@ -55,13 +56,16 @@ impl Server<'_> for Board {
         self.0.lock().unwrap().driven += 1;
         Poll::Ready(Ok(()))
     }
-    fn supports(&self, r: &Route<Operation>) -> bool {
-        r.code == r.declaration.op
+    fn supports(&self, r: &Route<Operation>) -> Result<(), Failure> {
+        (r.code == r.declaration.op)
+            .then_some(())
+            .ok_or(Failure::Unsupported)
     }
     fn connects(&self, start: &Operation, control: &Operation) -> bool {
         start.controls().contains(control)
     }
-    fn mount(&mut self, _: &[Route<Operation>]) -> Result<(), Failure> {
+    fn mount(&mut self, paths: &[Route<Operation>]) -> Result<(), Failure> {
+        self.0.lock().unwrap().mounted += paths.len();
         Ok(())
     }
     fn poll_request(
@@ -103,10 +107,14 @@ impl Server<'_> for Board {
         &mut self,
         (id, peer): (usize, u8),
         op: &Operation,
-        _: Coordinate,
-        issued: Option<u8>,
+        completion: Completion<u8>,
         value: &[u8],
     ) -> Outcome<()> {
+        let issued = completion.issued;
+        assert_eq!(
+            completion.status,
+            (*op == QueryAction).then_some(ActionState::Completed)
+        );
         let mut driver = self.0.lock().unwrap();
         match op {
             InvokeAction => driver.job = Some((id, peer, issued.unwrap())),
@@ -198,14 +206,13 @@ impl Behavior<Operation, u8, u8> for Plant {
 fn both_slots_progress_with_continuous_refill_and_full_intake() {
     let mut cx = Context::from_waker(Waker::noop());
     let read = declaration(ReadProperty, 0);
-    let image = Plan {
+    let plan = Plan {
         role: Role::Producer,
         declarations: &[read],
         routes: &[route(read)],
     };
     let driver = Arc::<Mutex<Driver>>::default();
-    let mut e =
-        ExposedThing::<_, _, 2>::install(image, Board(driver.clone(), true), Plant).unwrap();
+    let mut e = ExposedThing::<_, _, 2>::install(plan, Board(driver.clone(), true), Plant).unwrap();
     for _ in 0..2 {
         assert!(matches!(e.accept(&mut cx, &mut []), Poll::Ready(Ok(()))))
     }
@@ -240,14 +247,14 @@ fn continuing_work_and_responses_outlive_the_pending_slot() {
         declaration(QueryAction, 1),
         declaration(SubscribeEvent, 2),
     ];
-    let image = Plan {
+    let plan = Plan {
         role: Role::Producer,
         declarations: &decl,
         routes: &decl.map(route),
     };
     let driver = Arc::<Mutex<Driver>>::default();
     let mut e =
-        ExposedThing::<_, _, 1>::install(image, Board(driver.clone(), false), Plant).unwrap();
+        ExposedThing::<_, _, 1>::install(plan, Board(driver.clone(), false), Plant).unwrap();
     for (command, refused) in [
         ((0, 7, None), None),
         ((2, 7, None), None),
@@ -308,9 +315,13 @@ fn continuing_work_and_responses_outlive_the_pending_slot() {
 }
 
 struct Controls;
-struct Work(VecDeque<Report>);
+struct Work(VecDeque<Report>, bool);
 impl Exchange for Work {
-    fn poll(&mut self, _: &mut Context<'_>) -> Poll<Report> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Report> {
+        if std::mem::take(&mut self.1) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         Poll::Ready(self.0.pop_front().unwrap())
     }
     fn output(&self) -> &[u8] {
@@ -324,8 +335,8 @@ impl Client for Controls {
     type Code = Operation;
     type Peer = ();
     type Work<'a> = Work;
-    fn supports(&self, _: &(), _: &Route<Operation>) -> bool {
-        true
+    fn supports(&self, _: &(), _: &Route<Operation>) -> Result<(), Failure> {
+        Ok(())
     }
     fn connects(&self, _: &(), _: &Operation, _: &Operation) -> bool {
         true
@@ -336,16 +347,19 @@ impl Client for Controls {
         _: &'a Route<'a, Operation>,
         _: Buffers<'a>,
     ) -> Outcome<Work> {
-        Ok(Work(VecDeque::from([Report {
-            attempt: Attempt {
-                op: InvokeAction,
-                serial: 0,
-            },
-            outcome: Ok(Update::Accepted {
-                response: address(0),
-                bytes: 1,
-            }),
-        }])))
+        Ok(Work(
+            VecDeque::from([Report {
+                attempt: Attempt {
+                    op: InvokeAction,
+                    serial: 0,
+                },
+                outcome: Ok(Update::Accepted {
+                    response: address(0),
+                    bytes: 1,
+                }),
+            }]),
+            false,
+        ))
     }
     fn control(
         &self,
@@ -380,12 +394,12 @@ fn late_query_on_shared_form_cannot_complete_cancel() {
         declaration(QueryAction, 1),
         declaration(CancelAction, 1),
     ];
-    let image = Plan {
+    let plan = Plan {
         role: Role::Consumer,
         declarations: &decl,
         routes: &decl.map(route),
     };
-    let instance = ConsumedThing::install(image, &Controls, ()).unwrap();
+    let instance = ConsumedThing::install(plan, &Controls, ()).unwrap();
     let mut work = instance
         .begin(
             Some("x"),
@@ -452,8 +466,8 @@ impl Client for Faults {
     type Code = Operation;
     type Peer = ();
     type Work<'a> = Work;
-    fn supports(&self, _: &(), _: &Route<Operation>) -> bool {
-        true
+    fn supports(&self, _: &(), _: &Route<Operation>) -> Result<(), Failure> {
+        Ok(())
     }
     fn progress(&self) -> wot::Controls {
         wot::Controls::Independent
@@ -468,19 +482,22 @@ impl Client for Faults {
         _: Buffers<'a>,
     ) -> Outcome<Work> {
         let response = r.response(None).unwrap();
-        Ok(Work(VecDeque::from([Report {
-            attempt: Attempt {
-                op: r.code,
-                serial: 0,
-            },
-            outcome: Ok(if r.code == ReadProperty {
-                Update::Reply { response, bytes: 1 }
-            } else {
-                Update::Recovery {
-                    failure: response.failed(Failure::Transport),
-                }
-            }),
-        }])))
+        Ok(Work(
+            VecDeque::from([Report {
+                attempt: Attempt {
+                    op: r.code,
+                    serial: 0,
+                },
+                outcome: Ok(if r.code == ReadProperty {
+                    Update::Reply { response, bytes: 1 }
+                } else {
+                    Update::Recovery {
+                        failure: response.failed(Failure::Transport),
+                    }
+                }),
+            }]),
+            false,
+        ))
     }
     fn control(
         &self,
@@ -534,6 +551,7 @@ impl Client for Faults {
             }),
             _ => Ok(Update::Reply { response, bytes: 0 }),
         };
+        w.1 = input == b"delay";
         w.0.push_front(Report { attempt, outcome });
         Ok(())
     }
@@ -598,6 +616,10 @@ fn borrowed_control_needs_a_live_origin_and_checked_status_even_after_recovery()
         assert!(work.output().is_empty());
     }
     let query = work.control(QueryAction, b"delay").unwrap();
+    assert!(
+        work.poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
     assert_eq!(
         work.control(QueryAction, b"delay").unwrap_err().cause,
         Failure::Conflict
@@ -681,8 +703,8 @@ impl Client for Interest {
     type Code = Operation;
     type Peer = ();
     type Work<'a> = Receiver;
-    fn supports(&self, _: &(), _: &Route<Operation>) -> bool {
-        true
+    fn supports(&self, _: &(), _: &Route<Operation>) -> Result<(), Failure> {
+        Ok(())
     }
     fn connects(&self, _: &(), start: &Operation, control: &Operation) -> bool {
         start.controls().contains(control)
@@ -753,4 +775,39 @@ fn stop_failure_can_be_observed_without_reissuing_or_releasing_a_new_item() {
             Error::before(Failure::Retired)
         );
     }
+}
+
+#[test]
+fn a_celsius_application_must_accept_the_actual_plan_before_mount() {
+    use wot::retained::description::fixtures::reading;
+    // Only the data agreement is under test. This board simulates delivery.
+    struct Output;
+    impl provisioning::Translator for Output {
+        type Code = Operation;
+        fn translate(&self, input: provisioning::Input<'_>) -> Result<Option<Operation>, Failure> {
+            let Some(wot::retained::description::AffordanceKind::Property { schema, .. }) =
+                input.path.form().affordance().map(|a| &a.kind)
+            else {
+                return Ok(None);
+            };
+            Ok(
+                (schema.string_with_unit() && input.path.key().op == ReadProperty)
+                    .then_some(ReadProperty),
+            )
+        }
+    }
+    let driver = Arc::<Mutex<Driver>>::default();
+    for unit in ["F", "C"] {
+        let target = reading("test://sensor", unit, false).fixed();
+        let prepared = provisioning::prepare(&target, Role::Producer, &Output, 20).unwrap();
+        let e =
+            ExposedThing::<_, _, 1>::install(prepared.plan(), Board(driver.clone(), true), Plant);
+        assert_eq!(e.is_ok(), unit == "C");
+        assert_eq!(driver.lock().unwrap().mounted, usize::from(unit == "C"));
+    }
+    let nested = reading("test://sensor", "C", true).fixed();
+    assert!(matches!(
+        provisioning::prepare(&nested, Role::Producer, &Output, 20),
+        Err(Failure::Unsupported)
+    ));
 }

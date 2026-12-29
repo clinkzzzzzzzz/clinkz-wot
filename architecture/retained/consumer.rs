@@ -123,9 +123,12 @@ impl ConsumedThing {
             .open(call)
             .await
             .map_err(|e| path.check_error(e))?;
-        if !path.owns(stream.response()) {
+        if !stream.belongs_to(&self.owner) || !path.owns(stream.response()) {
             return Err(Error::accepted(Failure::InvalidData));
         }
+        self.owner
+            .check()
+            .map_err(|cause| stream.response().failed(cause))?;
         Ok(stream)
     }
 
@@ -228,7 +231,9 @@ impl ConsumedThing {
                 let branch = acknowledgement
                     .as_ref()
                     .map_or(Branch::Primary, |v| v.response.branch());
-                if !ReplyKind::Subscribed.allowed(op, answers, branch) {
+                if source.termination() != Termination::Receiving
+                    || !ReplyKind::Subscribed.allowed(op, answers, branch)
+                {
                     return Err(acknowledgement.as_ref().map_or_else(
                         || Error::accepted(Failure::InvalidData),
                         |a| origin.invalid(&a.response, Failure::InvalidData),
@@ -403,6 +408,9 @@ impl Subscription {
 
     pub async fn next(&mut self) -> Outcome<Option<Notification>> {
         self.owner.check().map_err(Error::before)?;
+        if self.termination() != Termination::Receiving {
+            return Ok(None);
+        }
         let Some(item) = self
             .source
             .next()
@@ -411,6 +419,9 @@ impl Subscription {
         else {
             return Ok(None);
         };
+        if self.termination() != Termination::Receiving {
+            return Err(Error::accepted(Failure::InvalidData));
+        }
         let event = matches!(
             self.path.key().op,
             Operation::SubscribeEvent | Operation::SubscribeAllEvents

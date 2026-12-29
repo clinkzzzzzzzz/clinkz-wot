@@ -186,6 +186,6 @@ pub fn prepare<'a, T: Translator>(
     };
     compiled
         .plan()
-        .qualify(role, |_| true, |a, b| translator.connects(a, b))?;
+        .qualify(role, |_| Ok(()), |a, b| translator.connects(a, b))?;
     Ok(compiled)
 }
