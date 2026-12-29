@@ -1,0 +1,12 @@
+[package]
+name = "firmware"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../firmware.rs"
+
+[dependencies]
+wot = { path = "../..", default-features = false }
+adapters = { path = "../bindings", default-features = false }

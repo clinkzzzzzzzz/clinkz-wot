@@ -1,0 +1,15 @@
+[package]
+name = "adapters"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "mod.rs"
+
+[features]
+default = ["std"]
+std = ["wot/std"]
+
+[dependencies]
+wot = { path = "../..", default-features = false }
