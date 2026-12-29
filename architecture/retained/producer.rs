@@ -265,28 +265,21 @@ impl Ingress {
             _ => unreachable!("a start response belongs to its start request"),
         };
         let selected = result.response.clone();
-        let negative = matches!(selected.branch(), Branch::Additional { success: false, .. });
-        let subscription = path.key.op.subscription();
-        let valid = match &answer {
-            Answer::Start(Handled::Accepted { job, .. }) => {
-                self.answers.continues()
-                    && !negative
-                    && path.key.op == Operation::InvokeAction
-                    && (job.is_some()
-                        || !path
-                            .key
-                            .op
-                            .controls()
-                            .iter()
-                            .any(|&op| td.operations.contains_key(&path.key.related(op))))
-            }
-            Answer::Start(Handled::Subscribed { .. }) => {
-                self.answers.continues() && !negative && subscription
-            }
-            Answer::Start(Handled::Finished(_)) => negative || self.answers != Answers::Continue,
-            _ => true,
+        let kind = match &answer {
+            Answer::Start(Handled::Accepted { .. }) => crate::ReplyKind::Accepted,
+            Answer::Start(Handled::Subscribed { .. }) => crate::ReplyKind::Subscribed,
+            Answer::Start(Handled::Finished(_)) => crate::ReplyKind::Finished,
+            Answer::Status(q) => crate::ReplyKind::Query(q.status.as_ref().map(|s| s.state)),
+            Answer::Control(_) => crate::ReplyKind::Control,
         };
-        if !valid {
+        let missing = matches!(answer, Answer::Start(Handled::Accepted { job: None, .. }))
+            && path
+                .key
+                .op
+                .controls()
+                .iter()
+                .any(|&op| td.operations.contains_key(&path.key.related(op)));
+        if missing || !kind.allowed(path.key.op, self.answers, selected.branch()) {
             return Err(InvalidReply {
                 selected,
                 cause: Failure::InvalidData,
@@ -304,7 +297,10 @@ impl Ingress {
         reply
             .deliver(self.origin(), answer)
             .await
-            .map_err(|error| Delivery { selected, error })
+            .map_err(|error| Delivery {
+                error: error.checked(|id| path.owns(id) && id.branch() == selected.branch()),
+                selected,
+            })
     }
 }
 
@@ -338,17 +334,19 @@ impl Publication {
         let Some(sink) = &self.responses else {
             return;
         };
-        let checked = response.and_then(|value| {
-            let schema = self
-                .path
-                .event_response(&self.occurrence.member)
-                .map_err(Error::accepted)?;
-            schema
-                .check(data::Direction::ToThing, &value)
-                .map_err(Error::accepted)?;
-            self.owner.check().map_err(Error::accepted)?;
-            Ok(value)
-        });
+        let checked = response
+            .map_err(|e| e.checked(|_| false))
+            .and_then(|value| {
+                let schema = self
+                    .path
+                    .event_response(&self.occurrence.member)
+                    .map_err(Error::accepted)?;
+                schema
+                    .check(data::Direction::ToThing, &value)
+                    .map_err(Error::accepted)?;
+                self.owner.check().map_err(Error::accepted)?;
+                Ok(value)
+            });
         sink.received(peer, checked);
     }
 
@@ -497,12 +495,14 @@ impl ExposedThing {
             if path.declaration().delivers(&occurrence.member, event) {
                 receipts.push(Receipt {
                     path: path.clone(),
-                    queued: mount.publish(Publication {
-                        owner: self.owner.clone(),
-                        path: path.clone(),
-                        occurrence: occurrence.clone(),
-                        responses: responses.clone(),
-                    }),
+                    queued: mount
+                        .publish(Publication {
+                            owner: self.owner.clone(),
+                            path: path.clone(),
+                            occurrence: occurrence.clone(),
+                            responses: responses.clone(),
+                        })
+                        .map_err(|e| e.checked(|_| false)),
                 });
             }
         }

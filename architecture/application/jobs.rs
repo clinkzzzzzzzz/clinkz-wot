@@ -3,7 +3,7 @@
 use super::*;
 use adapters::ActionProfile;
 use std::sync::Mutex;
-use wot::host::{
+use wot::retained::{
     Exchange, Origin, QueryResult,
     binding::*,
     producer::{Incoming, Ingress, Job},

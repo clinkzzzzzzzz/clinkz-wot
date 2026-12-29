@@ -2,7 +2,7 @@
 //! library can serve a fixed interface without ever constructing a Consumer.
 use adapters::{Broker, Http, HttpPublisher};
 use std::sync::Arc;
-use wot::host::{
+use wot::retained::{
     Behavior, BoxFuture, Branch, Builder, ConsumedThing, Consumer, Error, ExposedThing, Key, Map,
     Name, Options, Outcome, Peer, Processor, Producer, Reply, Request, Result, Revoker, Scope,
     Servient, ThingDescription, ThingModel, Value,
@@ -94,7 +94,7 @@ pub async fn read_selected(
 ) -> Outcome<Response> {
     thing
         .execute(
-            Request::ReadProperties(wot::host::Members::Selected(names)),
+            Request::ReadProperties(wot::retained::Members::Selected(names)),
             options,
         )
         .await
@@ -118,7 +118,7 @@ pub async fn hand_off(
 pub async fn inspect_recovery(
     response: &Response,
     options: impl FnOnce(&Installed) -> Options,
-) -> Option<(&Error, Outcome<wot::host::QueryResult>)> {
+) -> Option<(&Error, Outcome<wot::retained::QueryResult>)> {
     let Response::Recovery {
         failure,
         invocation,
@@ -134,9 +134,9 @@ pub async fn inspect_recovery(
 }
 
 pub async fn control(
-    job: &wot::host::Invocation,
+    job: &wot::retained::Invocation,
     options: impl Fn(&Installed) -> Options,
-) -> Outcome<(wot::host::QueryResult, Option<Outcome<Reply>>)> {
+) -> Outcome<(wot::retained::QueryResult, Option<Outcome<Reply>>)> {
     let path = job
         .query_path()
         .ok_or_else(|| Error::before(Failure::Unsupported))?;
@@ -182,11 +182,11 @@ pub async fn notifications(
 /// Both results are useful even if the second operation fails. After an
 /// interrupted stop the caller still owns the receiver and can inspect it.
 pub async fn receive_one(
-    subscription: &mut wot::host::Subscription,
+    subscription: &mut wot::retained::Subscription,
     options: Options,
 ) -> Outcome<(
-    Option<wot::host::consumer::Notification>,
-    Outcome<wot::host::consumer::StopReport>,
+    Option<wot::retained::consumer::Notification>,
+    Outcome<wot::retained::consumer::StopReport>,
 )> {
     let notification = subscription.next().await?;
     Ok((notification, subscription.stop(None, options).await))
@@ -366,15 +366,19 @@ pub async fn retire(exposed: ExposedThing, servient: &mut Servient) -> Result<()
     servient.shutdown().await
 }
 
-/// A provisioning tool borrows the compiled image while emitting board
-/// constants. The board owns the copied strings, code and referenced tables.
-pub fn provision<T: wot::host::provisioning::Translator>(
-    td: &ThingDescription,
+/// Keep the reference compilation while emitting and reading back a plan.
+/// The target reader must return the actual stored instructions.
+pub fn provision<'a, T: wot::provisioning::Translator>(
+    target: &wot::retained::Fixed,
     role: wot::Role,
-    board: &T,
-    emit: impl FnOnce(wot::provisioned::Image<'_, T::Code>) -> Result<()>,
-) -> Result<()> {
-    let compiled = wot::host::provisioning::generate(td, role, board)?;
-    wot::host::provisioning::audit(td, &compiled.image())?;
-    emit(compiled.image())
+    mapper: &T,
+    transfer: impl FnOnce(wot::plan::Plan<'_, T::Code>) -> Result<wot::plan::Plan<'a, T::Code>>,
+) -> Result<wot::plan::Plan<'a, T::Code>>
+where
+    T::Code: Eq,
+{
+    let compiled = wot::provisioning::prepare(target, role, mapper, 65536)?;
+    let stored = transfer(compiled.plan())?;
+    compiled.verify(target, role, &stored)?;
+    Ok(stored)
 }

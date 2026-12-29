@@ -68,7 +68,7 @@ impl PreparedForm {
     pub fn additional(&self) -> &[Representation] {
         &self.additional
     }
-    pub(super) fn accepts_continuation(&self, continues: bool) -> bool {
+    pub fn accepts_continuation(&self, continues: bool) -> bool {
         if self.key.op.subscription() {
             return continues;
         }
@@ -82,7 +82,7 @@ impl PreparedForm {
                     })
                 ))
     }
-    pub(super) fn declaration(&self) -> crate::FormOp<'_> {
+    pub fn declaration(&self) -> crate::FormOp<'_> {
         self.form().declaration(self.key.op)
     }
     pub fn has_codecs(&self, request_body: bool, response_body: bool) -> bool {
@@ -94,10 +94,17 @@ impl PreparedForm {
 
 /// Ordered proposal for one start and one path per declared control.
 /// A method commits to the entire tuple, including cross-protocol correlation.
+#[derive(Clone, Copy)]
 pub struct Family<'a> {
-    pub start: &'a PreparedForm,
+    pub start: &'a Arc<PreparedForm>,
     pub controls: &'a [Arc<PreparedForm>],
     pub fixed: &'a Fixed,
+}
+
+impl<'a> Family<'a> {
+    pub fn paths(self) -> impl Iterator<Item = &'a PreparedForm> {
+        std::iter::once(self.start.as_ref()).chain(self.controls.iter().map(AsRef::as_ref))
+    }
 }
 
 pub trait ClientBinding: Send + Sync {
@@ -123,6 +130,11 @@ pub enum Input {
 }
 
 pub trait ClientMethod: Send + Sync {
+    /// Serial promises no overlap. An SDK may queue or reject a second call.
+    fn progress(&self) -> crate::Controls {
+        crate::Controls::Serial
+    }
+
     /// Commit to each ordinary input on each selected path. Optional means
     /// omission has defined semantics. Security parameters never appear here.
     fn input(&self, _path: &PreparedForm, _name: &str) -> Input {

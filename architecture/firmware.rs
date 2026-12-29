@@ -1,40 +1,53 @@
-//! Firmware composition sketch. The input image is generated from one admitted
+//! Firmware composition sketch. The input plan is generated from one admitted
 //! TD. It carries every declaration, including unselected alternative Forms.
 #![no_std]
 
-use wot::{Failure, Operation, Outcome, provisioned::*};
+use wot::{Failure, Outcome, plan::Plan, scoped::*};
 
-/// Board initialization can reuse one set of instructions for several peers.
+/// Board initialization can reuse one set of instructions for compatible peers.
 pub fn attach<'a, B: Client>(
-    image: Image<'a, B::Code>,
+    plan: Plan<'a, B::Code>,
     client: &'a B,
     peer: B::Peer,
-) -> Result<Instance<'a, B>, Failure> {
-    Instance::provision(image, client, peer)
+) -> Result<ConsumedThing<'a, B>, Failure> {
+    ConsumedThing::install(plan, client, peer)
 }
 
 pub async fn read<B: Client>(
-    thing: &Instance<'_, B>,
+    thing: &ConsumedThing<'_, B>,
     property: &str,
     output: &mut [u8],
 ) -> Outcome<Update> {
+    // Keep native scratch and application destination distinct. The driver
+    // may return its own packet. Copy before dropping that view's owner.
+    let mut receive = [0; 128];
     let mut scratch = [0; 128];
     let buffers = Buffers {
         input: &[],
-        output,
+        output: &mut receive,
         scratch: &mut scratch,
     };
-    let mut read = Interaction::begin(thing, Some(property), Operation::ReadProperty, buffers)?;
-    core::future::poll_fn(|cx| read.poll(cx)).await.outcome
+    thing
+        .read(property, buffers, |response, bytes| {
+            output
+                .get_mut(..bytes.len())
+                .ok_or_else(|| response.failed(Failure::Capacity))?
+                .copy_from_slice(bytes);
+            Ok(Update::Reply {
+                response,
+                bytes: bytes.len(),
+            })
+        })
+        .await
 }
 
 /// This board has space for two application states and their reply paths.
 /// Poll drive, advance, response intake and accept fairly with reusable
 /// buffers. A full intake needs a handler completion. Keep driving the SDK.
-pub fn expose<'a, S: Server, A: Behavior<S::Peer, S::Continuation>>(
-    image: Image<'a, S::Code>,
+pub fn expose<'a, S: Server<'a>, A: Behavior<S::Code, S::Peer, S::Continuation>>(
+    plan: Plan<'a, S::Code>,
     server: S,
     app: A,
-) -> Result<Exposure<'a, S, A, 2>, Failure> {
-    Exposure::provision(image, server, app)
+) -> Result<ExposedThing<'a, S, A, 2>, Failure> {
+    ExposedThing::install(plan, server, app)
 }

@@ -1,0 +1,21 @@
+[package]
+name = "application"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../application.rs"
+
+[[test]]
+name = "integrations"
+path = "main.rs"
+
+[dependencies]
+wot = { path = "../.." }
+adapters = { path = "../bindings" }
+
+[dev-dependencies]
+wot = { path = "../..", features = ["fixtures"] }
+serde_json = "1"
+firmware = { path = "../firmware" }

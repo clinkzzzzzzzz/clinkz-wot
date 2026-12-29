@@ -1,11 +1,14 @@
-//! Exploratory Rust architecture for the Engine. No protocol or runtime implementation.
-//! Shared WoT operations, coverage rules and evidence need only core.
-#![cfg_attr(provisioned_only, no_std)]
+//! One WoT interaction contract. Protocol recognition and native progress
+//! belong to bindings. The contract and scoped execution require only core.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
-#[cfg(not(provisioned_only))]
-pub mod host;
-pub mod provisioned;
+pub mod plan;
+#[cfg(feature = "std")]
+pub mod provisioning;
+#[cfg(feature = "std")]
+pub mod retained;
+pub mod scoped;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -110,7 +113,7 @@ impl Answers {
 
 /// One declared operation on one Form, after interpreting TD defaults.
 /// A provisioning tool can emit these directly from an admitted description.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormOp<'a> {
     pub name: Option<&'a str>,
     pub op: Operation,
@@ -270,4 +273,105 @@ pub enum ActionState {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl Branch {
+    pub fn classify(
+        index: Option<usize>,
+        success: impl FnOnce(usize) -> Option<bool>,
+    ) -> Result<Self, Failure> {
+        Ok(match index {
+            None => Self::Primary,
+            Some(index) => Self::Additional {
+                index,
+                success: success(index).ok_or(Failure::InvalidData)?,
+            },
+        })
+    }
+
+    fn matches(self, success: impl FnOnce(usize) -> Option<bool>) -> bool {
+        match self {
+            Self::Primary => true,
+            Self::Additional {
+                index,
+                success: got,
+            } => success(index) == Some(got),
+        }
+    }
+
+    pub fn negative(self) -> bool {
+        matches!(self, Self::Additional { success: false, .. })
+    }
+}
+
+/// The semantic envelope, after a binding has classified the wire response.
+/// Checking the payload representation and the original work are separate obligations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyKind {
+    Finished,
+    Accepted,
+    Subscribed,
+    Query(Option<ActionState>),
+    Control,
+}
+
+impl ReplyKind {
+    pub fn allowed(self, op: Operation, answers: Answers, branch: Branch) -> bool {
+        match self {
+            Self::Finished => {
+                !op.is_control() && (branch.negative() || answers != Answers::Continue)
+            }
+            Self::Accepted => {
+                op == Operation::InvokeAction && answers.continues() && !branch.negative()
+            }
+            Self::Subscribed => op.subscription() && answers.continues() && !branch.negative(),
+            Self::Query(status) => {
+                op == Operation::QueryAction
+                    && match status {
+                        None => branch != Branch::Primary,
+                        Some(_) => !branch.negative(),
+                    }
+            }
+            Self::Control => op.is_control() && op != Operation::QueryAction,
+        }
+    }
+}
+
+impl<I> Error<I> {
+    /// A foreign branch cannot identify this result. Preserve the independently
+    /// reported handoff even if a collaborator supplied an inconsistent error.
+    pub fn checked(self, owns: impl FnOnce(&I) -> bool) -> Self {
+        if self
+            .response
+            .as_ref()
+            .is_some_and(|r| self.dispatch != Dispatch::Accepted || !owns(r))
+        {
+            Self {
+                cause: Failure::InvalidData,
+                response: None,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// The schedule a mapping commits to within one original invocation.
+/// Independent requires native progress, including during a stalled Query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Controls {
+    Serial,
+    Independent,
+}
+
+impl Failure {
+    /// Only with recognized acceptance, an independent token and declared
+    /// controls. Never use an authorization or retirement failure for recovery.
+    pub fn permits_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidData | Self::Transport | Self::Deadline | Self::Capacity
+        )
+    }
 }

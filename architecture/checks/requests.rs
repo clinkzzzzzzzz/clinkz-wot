@@ -24,6 +24,7 @@ impl Codec for Literal {
                 ("x".into(), v("on")),
                 ("other".into(), v("private")),
             ]))),
+            br#""on""# => Ok(v("on")),
             b"invalid" => Err(Failure::InvalidData),
             _ => Err(Failure::Unsupported),
         }
@@ -86,6 +87,7 @@ impl HttpService for LocalService {
     ) -> BoxFuture<'a, Outcome<HttpReply>> {
         Box::pin(async move {
             let (path, body) = match payload {
+                HttpPayload::Empty if self.uri == "/x" => (self.uri.clone(), vec![]),
                 HttpPayload::Members { variable, value }
                     if variable.as_ref() == "id" && value.as_ref() == "x" =>
                 {
@@ -145,7 +147,7 @@ fn inspect_and_constrain_reselection_and_check_the_received_http_request() {
     let url = format!("http://{addr}");
     let join = std::thread::spawn(move || {
         let mut seen = vec![];
-        for (i, stream) in listener.incoming().take(4).enumerate() {
+        for (i, stream) in listener.incoming().take(6).enumerate() {
             let mut stream = BufReader::new(stream.unwrap());
             stream
                 .get_ref()
@@ -154,6 +156,8 @@ fn inspect_and_constrain_reselection_and_check_the_received_http_request() {
             seen.push(receive(&mut stream));
             let body = if i < 2 {
                 ""
+            } else if i == 3 || i == 5 {
+                r#""on""#
             } else {
                 r#"{"x":"on","other":"private"}"#
             };
@@ -240,6 +244,8 @@ fn inspect_and_constrain_reselection_and_check_the_received_http_request() {
             );
         }
         run(application::read_selected(&t, vec!["x".into()], options())).unwrap();
+        let read = run(t.read("x".into(), options())).unwrap();
+        assert!(read.value == Some(v("on")));
     }
     let seen = join.join().unwrap();
     assert_eq!(
@@ -248,7 +254,9 @@ fn inspect_and_constrain_reselection_and_check_the_received_http_request() {
             ("PUT /meters/17 HTTP/1.1".into(), br#""on""#.to_vec()),
             ("PUT /default HTTP/1.1".into(), br#""on""#.to_vec()),
             ("POST /selected HTTP/1.1".into(), br#"["x"]"#.to_vec()),
+            ("GET /x HTTP/1.1".into(), vec![]),
             ("GET /list/x HTTP/1.1".into(), vec![]),
+            ("GET /x HTTP/1.1".into(), vec![]),
         ]
     );
 }

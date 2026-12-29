@@ -238,18 +238,9 @@ impl PreparedForm {
     }
 
     pub fn response(&self, additional: Option<usize>) -> Result<ResponseId> {
-        let branch = match additional {
-            None => Branch::Primary,
-            Some(index) => Branch::Additional {
-                index,
-                success: self
-                    .form()
-                    .additional
-                    .get(index)
-                    .ok_or(Failure::InvalidData)?
-                    .success,
-            },
-        };
+        let branch = Branch::classify(additional, |i| {
+            self.form().additional.get(i).map(|r| r.success)
+        })?;
         Ok(ResponseId {
             td: self.td.clone(),
             slot: self.slot,
@@ -280,7 +271,20 @@ impl PreparedForm {
     }
 
     pub(super) fn owns(&self, id: &ResponseId) -> bool {
-        self.td.same(&id.td) && self.key == id.key && id.slot == self.slot
+        self.td.same(&id.td)
+            && self.key == id.key
+            && id.slot == self.slot
+            && id
+                .branch
+                .matches(|i| self.form().additional.get(i).map(|r| r.success))
+    }
+
+    pub(super) fn check_error(&self, error: Error) -> Error {
+        error.checked(|id| self.owns(id))
+    }
+
+    pub(super) fn invalid(&self, id: &ResponseId, cause: Failure) -> Error {
+        self.check_error(id.failed(cause))
     }
 
     pub(super) fn validate_reply(&self, payload: Payload<'_>, reply: &Reply) -> Result<()> {
@@ -315,15 +319,19 @@ impl PreparedForm {
         // A status document and the contained final Action output have
         // different constraints. The adapter validates the profile envelope.
         if let Payload::Query(status) = payload {
-            match (reply.response.branch(), status) {
-                (Branch::Primary, None) | (Branch::Additional { success: false, .. }, Some(_)) => {
+            if !crate::ReplyKind::Query(status.map(|s| s.state)).allowed(
+                self.key.op,
+                crate::Answers::Finish,
+                reply.response.branch(),
+            ) {
+                return Err(Failure::InvalidData);
+            }
+            if let Some(s) = status {
+                if s.state == ActionState::Completed {
+                    self.check_action_output(td, s.output.as_ref())?;
+                } else if s.output.is_some() {
                     return Err(Failure::InvalidData);
                 }
-                (_, Some(s)) if s.state == ActionState::Completed => {
-                    self.check_action_output(td, s.output.as_ref())?
-                }
-                (_, Some(s)) if s.output.is_some() => return Err(Failure::InvalidData),
-                _ => (),
             }
         }
         Ok(())

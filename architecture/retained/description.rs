@@ -103,6 +103,7 @@ pub struct FormTerms {
     pub additional: Vec<ExpectedResponse>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct OccurrenceTerms {
     pub href: Name,
     pub scheme: Name, // effective scheme including base and retrieval context
@@ -142,7 +143,7 @@ pub struct InteractionAffordance {
 /// Private storage. Structural equality can share semantics and indexing.
 /// It says nothing about the suitability of a binding.
 #[derive(PartialEq, Eq)]
-pub(super) struct Structure {
+pub(crate) struct Structure {
     pub edition: Edition,
     pub contexts: Map<Value>, // resolved catalog entries actually used during projection
     pub profiles: Vec<Name>,
@@ -159,7 +160,7 @@ pub(super) struct Structure {
 }
 
 impl Structure {
-    pub fn interaction(&self, key: &Key) -> Option<&InteractionAffordance> {
+    pub(super) fn interaction(&self, key: &Key) -> Option<&InteractionAffordance> {
         let name = key.name.as_ref()?;
         match key.op.target() {
             Target::Property => self.properties.get(name),
@@ -227,7 +228,7 @@ impl Structure {
 }
 
 /// All relative references are interpreted with this instance's base.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Metadata {
     pub id: Option<Name>,
     pub title: Name,
@@ -235,6 +236,7 @@ pub struct Metadata {
     pub retrieved_from: Option<Name>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Individual {
     structure: Arc<Structure>,
     metadata: Metadata,
@@ -318,7 +320,7 @@ impl<'a> Form<'a> {
         }
         Ok(false)
     }
-    pub(super) fn declaration(self, op: Operation) -> crate::FormOp<'a> {
+    pub(crate) fn declaration(self, op: Operation) -> crate::FormOp<'a> {
         let scope = &self.td.structure().forms[self.slot].scope;
         crate::FormOp {
             name: scope.name().map(AsRef::as_ref),
@@ -329,10 +331,10 @@ impl<'a> Form<'a> {
 }
 
 impl ThingDescription {
-    pub(super) fn structure(&self) -> &Structure {
+    pub(crate) fn structure(&self) -> &Structure {
         &self.0.structure
     }
-    pub(super) fn form(&self, slot: usize) -> Form<'_> {
+    pub(crate) fn form(&self, slot: usize) -> Form<'_> {
         Form { td: self, slot }
     }
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -439,6 +441,15 @@ pub struct Fixed {
 }
 
 impl Fixed {
+    /// Compare the interpreted source, context, operands and requirements.
+    /// Active attachment identity still uses the original owner.
+    pub(crate) fn same_inputs(&self, other: &Self) -> bool {
+        self.td.0 == other.td.0 && self.values == other.values && self.required == other.required
+    }
+    pub(crate) fn constrained(&self) -> bool {
+        !self.values.is_empty() || !self.required.is_empty()
+    }
+
     pub fn description(&self) -> &ThingDescription {
         &self.td
     }
@@ -748,7 +759,7 @@ fn validate_graph(td: &ThingDescription) -> Result<()> {
     )
 }
 
-#[cfg(any(test, architecture_examples))]
+#[cfg(any(test, feature = "fixtures"))]
 #[path = "fixtures.rs"]
 pub mod fixtures;
 

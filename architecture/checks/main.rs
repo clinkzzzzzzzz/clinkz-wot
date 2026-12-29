@@ -1,5 +1,5 @@
 //! External application and integration scenarios. Build wot with
-//! --cfg architecture_examples for synthetic projections only.
+//! the fixtures feature for synthetic projections only.
 use std::{
     future::Future,
     sync::{
@@ -12,7 +12,7 @@ use std::{
 use wot::{
     Failure, Operation,
     Operation::*,
-    host::{
+    retained::{
         binding::*,
         description::fixtures::{action, local},
         producer::*,
@@ -21,10 +21,10 @@ use wot::{
 };
 
 mod broker;
-mod device;
 mod publication;
 mod requests;
 mod routing;
+mod scoped;
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {

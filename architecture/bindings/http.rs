@@ -140,17 +140,6 @@ fn method(path: &PreparedForm) -> Result<Option<Name>> {
     }
 }
 
-fn may_continue(path: &PreparedForm) -> bool {
-    path.key().op == Operation::InvokeAction
-        && !matches!(
-            path.form().affordance().map(|a| &a.kind),
-            Some(description::AffordanceKind::Action {
-                synchronous: Some(true),
-                ..
-            })
-        )
-}
-
 impl<P: Pool + 'static> ClientBinding for Http<P> {
     fn qualify(self: Arc<Self>, family: Family<'_>) -> Result<Option<Arc<dyn ClientMethod>>> {
         let Some(method) = method(family.start)? else {
@@ -188,7 +177,7 @@ impl<P: Pool + 'static> ClientBinding for Http<P> {
         } else {
             None
         };
-        let actions = if may_continue(family.start) {
+        let actions = if family.start.accepts_continuation(true) {
             let Some(profile) = &self.actions else {
                 return Ok(None);
             };

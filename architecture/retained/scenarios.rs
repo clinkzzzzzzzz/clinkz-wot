@@ -1,7 +1,7 @@
 //! Executable architectural counterexamples. Start at the projection boundary
 //! with hand-built semantic fixtures. No JSON parser, live SDK or executor.
 use super::*;
-use crate::{Dispatch, Role};
+use crate::{Dispatch, Role, provisioning};
 use Operation::*;
 use binding::*;
 use consumer::Response;
@@ -713,7 +713,7 @@ struct Board;
 impl provisioning::Translator for Board {
     type Code = Operation;
     fn translate(&self, input: provisioning::Input<'_>) -> Result<Option<Operation>> {
-        Ok((input.form.href() != "unsupported").then_some(input.key.op))
+        Ok((input.path.form().href() != "unsupported").then_some(input.path.key().op))
     }
     fn answers(&self, op: &Operation) -> Answers {
         if op.subscription() {
@@ -730,25 +730,26 @@ impl provisioning::Translator for Board {
 #[test]
 fn provisioning_counts_declined_alternatives_and_default_controls() {
     let td = td(&[(event(), &[], "unsupported"), (event(), &[], "events")]);
-    let code = provisioning::generate(&td, Role::Consumer, &Board).unwrap();
-    assert_eq!(code.image().declarations.len(), 4);
-    assert_eq!(code.image().routes.len(), 2);
+    let fixed = td.fixed();
+    let code = provisioning::prepare(&fixed, Role::Consumer, &Board, 100).unwrap();
+    assert_eq!(code.plan().declarations.len(), 4);
+    assert_eq!(code.plan().routes.len(), 2);
     assert!(matches!(
-        provisioning::generate(&td, Role::Producer, &Board),
+        provisioning::prepare(&fixed, Role::Producer, &Board, 100),
         Err(Failure::Unsupported)
     ));
-    let mut image = code.image();
-    provisioning::audit(&td, &image).unwrap();
+    let mut image = code.plan();
+    code.verify(&fixed, Role::Consumer, &image).unwrap();
     // Removing a declined Form from the declarations escapes route-only checks.
     image.declarations = &image.declarations[1..];
     image
         .qualify(Role::Consumer, |_| true, |_, _| true)
         .unwrap();
     assert_eq!(
-        provisioning::audit(&td, &image),
+        code.verify(&fixed, Role::Consumer, &image),
         Err(Failure::InvalidDescription)
     );
-    let mut image = code.image();
+    let mut image = code.plan();
     image.routes = &image.routes[..1];
     assert!(
         image
@@ -893,10 +894,22 @@ fn completing_a_partial_form_preserves_alternatives_and_scope() {
 
 #[test]
 fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
-    use crate::{Outcome, provisioned as device};
-    struct Work(Operation);
+    use crate::{Outcome, scoped as device};
+    struct Work(Operation, bool);
     impl device::Exchange for Work {
         fn poll(&mut self, _: &mut Context<'_>) -> Poll<device::Report> {
+            if !std::mem::replace(&mut self.1, true) {
+                return Poll::Ready(device::Report {
+                    attempt: device::Attempt {
+                        op: self.0,
+                        serial: 0,
+                    },
+                    outcome: Ok(device::Update::Subscribed {
+                        response: None,
+                        bytes: 0,
+                    }),
+                });
+            }
             Poll::Ready(device::Report {
                 attempt: device::Attempt {
                     op: self.0,
@@ -912,6 +925,9 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         fn output(&self) -> &[u8] {
             &[]
         }
+        fn termination(&self) -> Option<Termination> {
+            Some(Termination::Receiving)
+        }
         fn respond(&mut self, _: &[u8]) -> Outcome<()> {
             Ok(())
         }
@@ -921,7 +937,7 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         type Code = Operation;
         type Peer = ();
         type Work<'a> = Work;
-        fn supports(&self, _: &(), _: &device::Route<'_, Operation>) -> bool {
+        fn supports(&self, _: &(), _: &crate::plan::Route<'_, Operation>) -> bool {
             true
         }
         fn connects(&self, _: &(), _: &Operation, _: &Operation) -> bool {
@@ -931,7 +947,7 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
             &self,
             _: &mut Work,
             _: device::Attempt,
-            _: &Operation,
+            _: &crate::plan::Route<Operation>,
             _: &[u8],
         ) -> Outcome<()> {
             Ok(())
@@ -939,25 +955,33 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
         fn start<'a>(
             &'a self,
             _: &'a (),
-            op: &'a Operation,
+            op: &'a crate::plan::Route<'a, Operation>,
             _: device::Buffers<'a>,
         ) -> Outcome<Self::Work<'a>> {
-            Ok(Work(*op))
+            Ok(Work(op.code, false))
         }
     }
     let td = td(&[
         (property(), &[ObserveProperty], "obs"),
         (event(), &[SubscribeEvent], "event"),
     ]);
-    let compiled = provisioning::generate(&td, Role::Consumer, &Board).unwrap();
-    let instance = device::Instance::provision(compiled.image(), &Client, ()).unwrap();
+    let fixed = td.fixed();
+    let compiled = provisioning::prepare(&fixed, Role::Consumer, &Board, 100).unwrap();
+    let instance = device::ConsumedThing::install(compiled.plan(), &Client, ()).unwrap();
     for op in [ObserveProperty, SubscribeEvent] {
         let buffers = device::Buffers {
             input: &[],
             output: &mut [],
             scratch: &mut [],
         };
-        let mut pending = device::Interaction::begin(&instance, Some("x"), op, buffers).unwrap();
+        let mut pending = instance.begin(Some("x"), op, buffers).unwrap();
+        assert!(matches!(
+            pending.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(device::Report {
+                outcome: Ok(device::Update::Subscribed { .. }),
+                ..
+            })
+        ));
         let update = pending.poll(&mut Context::from_waker(Waker::noop()));
         if op == ObserveProperty {
             assert!(matches!(
@@ -971,6 +995,16 @@ fn borrowed_interaction_rejects_a_property_responder_and_double_reply() {
             assert!(matches!(
                 update,
                 Poll::Ready(device::Report { outcome: Ok(_), .. })
+            ));
+            assert!(matches!(
+                pending.poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(device::Report {
+                    outcome: Err(crate::Error {
+                        cause: Failure::Conflict,
+                        ..
+                    }),
+                    ..
+                })
             ));
             pending.respond(&[]).unwrap();
         }

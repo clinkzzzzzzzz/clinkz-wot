@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use wot::host::{binding::*, producer::*, *};
+use wot::retained::{binding::*, producer::*, *};
 use wot::{Failure, Operation};
 
 mod http;

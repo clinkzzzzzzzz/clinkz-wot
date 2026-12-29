@@ -2,6 +2,7 @@ use super::binding::*;
 use super::preparation::{Installed, Method, PreparedConsumer, Selection};
 use super::runtime::{Access, Preparation};
 use super::*;
+use crate::ReplyKind;
 use data::Payload;
 
 pub struct Consumer {
@@ -64,6 +65,14 @@ impl ConsumedThing {
         self.owner.description()
     }
 
+    /// Inspect before invoking when cancellation during a stalled query matters.
+    pub fn progress(&self, action: &str) -> Option<crate::Controls> {
+        self.selected
+            .methods
+            .get(&Key::named(Operation::InvokeAction, action.into()))
+            .map(|m| m.progress)
+    }
+
     pub fn selected(&self, key: &Key) -> Option<&Installed> {
         let method = self.selected.methods.get(&key.related(key.op.primary()))?;
         if key.op.is_control() {
@@ -108,16 +117,36 @@ impl ConsumedThing {
         let (method, call) = self
             .prepare_call(&Request::Read(property), options)
             .map_err(Error::before)?;
-        method.client.open(call).await
+        let path = &method.primary.path;
+        let stream = method
+            .client
+            .open(call)
+            .await
+            .map_err(|e| path.check_error(e))?;
+        if !path.owns(stream.response()) {
+            return Err(Error::accepted(Failure::InvalidData));
+        }
+        Ok(stream)
     }
 
     pub async fn execute(&self, request: Request, options: Options) -> Outcome<Response> {
         let (method, call) = self
             .prepare_call(&request, options)
             .map_err(Error::before)?;
-        let started = method.client.start(call, &request).await?;
+        let origin = &method.primary.path;
+        let started = method
+            .client
+            .start(call, &request)
+            .await
+            .map_err(|e| origin.check_error(e))?;
         let op = method.primary.key().op;
-        let subscription = op.subscription();
+        let answers = if op.subscription() {
+            Answers::Continue
+        } else if origin.accepts_continuation(true) {
+            Answers::Either
+        } else {
+            Answers::Finish
+        };
         let path = |op| method.controls.iter().find(|p| p.key().op == op).cloned();
         let check = |reply: &Reply, payload: Payload<'_>| {
             method
@@ -125,17 +154,12 @@ impl ConsumedThing {
                 .path
                 .validate_reply(payload, reply)
                 .and_then(|_| self.owner.check())
-                .map_err(|cause| reply.response.failed(cause))
+                .map_err(|cause| origin.invalid(&reply.response, cause))
         };
         match started {
             Started::Finished(reply) => {
                 check(&reply, Payload::Finished(&request))?;
-                if subscription
-                    && !matches!(
-                        reply.response.branch(),
-                        Branch::Additional { success: false, .. }
-                    )
-                {
+                if !ReplyKind::Finished.allowed(op, answers, reply.response.branch()) {
                     return Err(reply.response.failed(Failure::InvalidData));
                 }
                 Ok(Response::Finished(reply))
@@ -144,6 +168,7 @@ impl ConsumedThing {
                 acknowledgement,
                 control,
             } => {
+                let acknowledgement = acknowledgement.map_err(|e| origin.check_error(e));
                 let id = match &acknowledgement {
                     Ok(reply) => &reply.response,
                     Err(error) => {
@@ -153,13 +178,11 @@ impl ConsumedThing {
                         error.response.as_ref().ok_or_else(|| error.clone())?
                     }
                 };
-                if op != Operation::InvokeAction
-                    || !method.primary.path.owns(id)
+                if !origin.owns(id)
                     || (control.is_none() && !method.controls.is_empty())
-                    || matches!(id.branch(), Branch::Additional { success: false, .. })
-                    || !method.primary.path.accepts_continuation(true)
+                    || !ReplyKind::Accepted.allowed(op, answers, id.branch())
                 {
-                    return Err(id.failed(Failure::InvalidData));
+                    return Err(origin.invalid(id, Failure::InvalidData));
                 }
                 let invoke = |control| Invocation {
                     owner: self.owner.clone(),
@@ -180,14 +203,7 @@ impl ConsumedThing {
                 self.owner.check().map_err(|e| evidence.failed(e))?;
                 match (checked, control) {
                     (Err(failure), Some(Control::Independent(handle)))
-                        if !method.controls.is_empty()
-                            && matches!(
-                                failure.cause,
-                                Failure::InvalidData
-                                    | Failure::Transport
-                                    | Failure::Deadline
-                                    | Failure::Capacity
-                            ) =>
+                        if !method.controls.is_empty() && failure.cause.permits_recovery() =>
                     {
                         Ok(Response::Recovery {
                             failure,
@@ -209,17 +225,13 @@ impl ConsumedThing {
                 acknowledgement,
                 source,
             } => {
-                if !subscription
-                    || acknowledgement.as_ref().is_some_and(|a| {
-                        matches!(
-                            a.response.branch(),
-                            Branch::Additional { success: false, .. }
-                        )
-                    })
-                {
+                let branch = acknowledgement
+                    .as_ref()
+                    .map_or(Branch::Primary, |v| v.response.branch());
+                if !ReplyKind::Subscribed.allowed(op, answers, branch) {
                     return Err(acknowledgement.as_ref().map_or_else(
                         || Error::accepted(Failure::InvalidData),
-                        |a| a.response.failed(Failure::InvalidData),
+                        |a| origin.invalid(&a.response, Failure::InvalidData),
                     ));
                 }
                 if let Some(reply) = &acknowledgement {
@@ -290,19 +302,27 @@ impl Invocation {
     pub async fn query(&self, options: Options) -> Outcome<QueryResult> {
         let call = self.call(&self.query, options).map_err(Error::before)?;
         let path = call.path.clone();
-        let result = self.control.query(call).await?;
+        let result = self
+            .control
+            .query(call)
+            .await
+            .map_err(|e| path.check_error(e))?;
         path.validate_reply(Payload::Query(result.status.as_ref()), &result.reply)
             .and_then(|_| self.owner.check())
-            .map_err(|e| result.reply.response.failed(e))?;
+            .map_err(|e| path.invalid(&result.reply.response, e))?;
         Ok(result)
     }
     pub async fn cancel(&self, options: Options) -> Outcome<Reply> {
         let call = self.call(&self.cancel, options).map_err(Error::before)?;
         let path = call.path.clone();
-        let reply = self.control.cancel(call).await?;
+        let reply = self
+            .control
+            .cancel(call)
+            .await
+            .map_err(|e| path.check_error(e))?;
         path.validate_reply(Payload::Control, &reply)
             .and_then(|_| self.owner.check())
-            .map_err(|e| reply.response.failed(e))?;
+            .map_err(|e| path.invalid(&reply.response, e))?;
         Ok(reply)
     }
 }
@@ -345,7 +365,10 @@ impl EventReply {
             .check(data::Direction::ToThing, &value)
             .map_err(Error::before)?;
         self.owner.check().map_err(Error::before)?;
-        self.original.send(value).await
+        self.original
+            .send(value)
+            .await
+            .map_err(|e| e.checked(|_| false))
     }
 }
 
@@ -380,7 +403,12 @@ impl Subscription {
 
     pub async fn next(&mut self) -> Outcome<Option<Notification>> {
         self.owner.check().map_err(Error::before)?;
-        let Some(item) = self.source.next().await? else {
+        let Some(item) = self
+            .source
+            .next()
+            .await
+            .map_err(|e| self.path.path.check_error(e))?
+        else {
             return Ok(None);
         };
         let event = matches!(
@@ -426,7 +454,10 @@ impl Subscription {
             self.termination(),
             Termination::Pending | Termination::Uncertain
         ) {
-            self.source.settle().await?;
+            self.source
+                .settle()
+                .await
+                .map_err(|e| e.checked(|_| false))?;
         }
         Ok(self.termination())
     }
@@ -443,12 +474,16 @@ impl Subscription {
             .validate_stop(input.as_ref())
             .map_err(Error::before)?;
         let call = path.call(&self.owner, options).map_err(Error::before)?;
-        let reply = self.source.stop(call, input).await?;
+        let reply = self
+            .source
+            .stop(call, input)
+            .await
+            .map_err(|e| path.path.check_error(e))?;
         if let Some(v) = &reply {
             path.path
                 .validate_reply(Payload::Control, v)
                 .and_then(|_| self.owner.check())
-                .map_err(|cause| v.response.failed(cause))?;
+                .map_err(|cause| path.path.invalid(&v.response, cause))?;
         }
         Ok(StopReport {
             termination: self.termination(),

@@ -1,4 +1,4 @@
-//! Runtime configuration with std. A document, a prepared interface and a live Thing
+//! Independently retained work with std. A document, a prepared interface and a live Thing
 //! are independently usable values with different owners.
 use crate::{ActionState, Failure, Operation};
 pub use crate::{Branch, Termination};
@@ -10,7 +10,7 @@ pub mod data;
 pub mod description;
 pub mod preparation;
 pub mod producer;
-pub mod provisioning;
+
 pub mod runtime;
 
 pub use consumer::{ConsumedThing, Consumer, Invocation, Subscription};
@@ -102,8 +102,8 @@ impl Request {
     }
 }
 
-/// A classified host response keeps its exact TD and operation, even in an error.
-/// The provisioned representation uses coordinates relative to its trusted image.
+/// A classified retained response keeps its exact TD and operation, even in an error.
+/// The scoped representation uses coordinates relative to its trusted plan.
 #[derive(Clone)]
 pub struct ResponseId {
     pub(crate) td: ThingDescription,

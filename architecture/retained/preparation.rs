@@ -20,6 +20,7 @@ pub(super) struct Method {
     pub primary: Arc<Installed>,
     pub controls: Vec<Arc<Installed>>,
     pub client: Arc<dyn ClientMethod>,
+    pub progress: crate::Controls,
 }
 
 /// A read-only view of the installed mapping. No method or secret slots.
@@ -89,9 +90,9 @@ pub struct PreparedProducer {
     pub(super) sources: Arc<BTreeMap<Scope, Vec<Name>>>,
 }
 
-struct Budget(usize);
+pub(crate) struct Budget(pub(crate) usize);
 impl Budget {
-    fn step(&mut self) -> Result<()> {
+    pub(crate) fn step(&mut self) -> Result<()> {
         self.0 = self.0.checked_sub(1).ok_or(Failure::Capacity)?;
         Ok(())
     }
@@ -122,31 +123,38 @@ impl Preparation {
         owner.check()
     }
     fn path(&self, td: &ThingDescription, key: &Key, slot: usize) -> Arc<PreparedForm> {
-        let form = td.form(slot);
-        let representation = |media: &Name| Representation {
-            media_type: media.clone(),
-            coding: form.coding.clone(),
-            codec: self
-                .codecs
-                .iter()
-                .find(|c| c.supports(media, form.coding.as_deref()))
-                .cloned(),
-        };
-        Arc::new(PreparedForm {
-            key: key.clone(),
-            td: td.clone(),
-            slot,
-            request: representation(&form.media_type),
-            primary: representation(&form.response.media_type),
-            additional: form
-                .additional
-                .iter()
-                .map(|r| representation(&r.media_type))
-                .collect(),
-        })
+        prepare_path(&self.codecs, td, key, slot)
     }
 }
 
+pub(crate) fn prepare_path(
+    codecs: &[Arc<dyn Codec>],
+    td: &ThingDescription,
+    key: &Key,
+    slot: usize,
+) -> Arc<PreparedForm> {
+    let form = td.form(slot);
+    let representation = |media: &Name| Representation {
+        media_type: media.clone(),
+        coding: form.coding.clone(),
+        codec: codecs
+            .iter()
+            .find(|c| c.supports(media, form.coding.as_deref()))
+            .cloned(),
+    };
+    Arc::new(PreparedForm {
+        key: key.clone(),
+        td: td.clone(),
+        slot,
+        request: representation(&form.media_type),
+        primary: representation(&form.response.media_type),
+        additional: form
+            .additional
+            .iter()
+            .map(|r| representation(&r.media_type))
+            .collect(),
+    })
+}
 impl Consumer {
     pub fn prepare(&self, td: &ThingDescription) -> Result<PreparedConsumer> {
         self.prepare_fixed(td.fixed())
@@ -196,49 +204,85 @@ impl Consumer {
         slots: &[usize],
         budget: &mut Budget,
     ) -> Result<Method> {
+        let search = Search {
+            fixed,
+            codecs: &self.preparation.codecs,
+        };
+        search.choose(key, slots, budget, &self.bindings, |binding, family| {
+            let Some(client) = binding.clone().qualify(family)? else {
+                return Ok(None);
+            };
+            for path in family.paths() {
+                for (scope, name) in fixed.requirements(path.key()) {
+                    if !client.confines(path, scope, name, fixed.get(scope, name).unwrap())? {
+                        return Ok(None);
+                    }
+                }
+            }
+            let primary = Installed::new(family.start.clone(), client.as_ref(), fixed)?;
+            let controls = family
+                .controls
+                .iter()
+                .map(|p| Installed::new(p.clone(), client.as_ref(), fixed))
+                .collect::<Result<_>>()?;
+            Ok(Some(Method {
+                primary,
+                controls,
+                progress: client.progress(),
+                client,
+            }))
+        })
+    }
+}
+
+/// One ordering, search allowance and error policy for live methods and
+/// preselected instructions. A binding judges the entire proposed tuple.
+pub(crate) struct Search<'a> {
+    pub fixed: &'a Fixed,
+    pub codecs: &'a [Arc<dyn Codec>],
+}
+
+impl Search<'_> {
+    pub fn choose<P, R>(
+        &self,
+        key: &Key,
+        slots: &[usize],
+        budget: &mut Budget,
+        providers: &[P],
+        mut qualify: impl FnMut(&P, Family<'_>) -> Result<Option<R>>,
+    ) -> Result<R> {
+        let td = self.fixed.description();
         for &slot in slots {
             budget.step()?;
-            let primary = self.preparation.path(fixed.description(), key, slot);
+            let primary = prepare_path(self.codecs, td, key, slot);
             if primary.form().has_body_security()? {
                 continue;
             }
-            for binding in &self.bindings {
-                let mut controls = vec![];
-                if let Some(client) =
-                    self.try_family(fixed, binding, &primary, &mut controls, budget)?
+            for provider in providers {
+                if let Some(choice) =
+                    self.try_family(&primary, &mut vec![], budget, &mut |f| qualify(provider, f))?
                 {
-                    let primary = Installed::new(primary, client.as_ref(), fixed)?;
-                    let controls = controls
-                        .into_iter()
-                        .map(|p| Installed::new(p, client.as_ref(), fixed))
-                        .collect::<Result<_>>()?;
-                    return Ok(Method {
-                        primary,
-                        controls,
-                        client,
-                    });
+                    return Ok(choice);
                 }
             }
         }
         Err(Failure::Unsupported)
     }
 
-    // Depth is the number of control kinds (at most two). Charge every
-    // proposed control and every tuple, including negative answers.
-    fn try_family(
+    // Depth is bounded by the number of control kinds, currently two.
+    fn try_family<R>(
         &self,
-        fixed: &Fixed,
-        binding: &Arc<dyn ClientBinding>,
-        start: &PreparedForm,
+        start: &Arc<PreparedForm>,
         controls: &mut Vec<Arc<PreparedForm>>,
         budget: &mut Budget,
-    ) -> Result<Option<Arc<dyn ClientMethod>>> {
-        let td = fixed.description();
-        for &op in start.key.op.controls() {
-            let key = start.key.related(op);
-            if controls.iter().any(|p| p.key.op == op) {
+        qualify: &mut impl FnMut(Family<'_>) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
+        let td = self.fixed.description();
+        for &op in start.key().op.controls() {
+            if controls.iter().any(|p| p.key().op == op) {
                 continue;
             }
+            let key = start.key().related(op);
             let Some(slots) = td.structure().operations.get(&key) else {
                 continue;
             };
@@ -247,31 +291,20 @@ impl Consumer {
                 if td.form(slot).has_body_security()? {
                     continue;
                 }
-                controls.push(self.preparation.path(td, &key, slot));
-                if let Some(client) = self.try_family(fixed, binding, start, controls, budget)? {
-                    return Ok(Some(client));
+                controls.push(prepare_path(self.codecs, td, &key, slot));
+                if let Some(result) = self.try_family(start, controls, budget, qualify)? {
+                    return Ok(Some(result));
                 }
                 controls.pop();
             }
             return Ok(None);
         }
         budget.step()?;
-        let family = Family {
+        qualify(Family {
             start,
             controls,
-            fixed,
-        };
-        let Some(client) = binding.clone().qualify(family)? else {
-            return Ok(None);
-        };
-        for path in std::iter::once(start).chain(controls.iter().map(AsRef::as_ref)) {
-            for (scope, name) in fixed.requirements(&path.key) {
-                if !client.confines(path, scope, name, fixed.get(scope, name).unwrap())? {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(client))
+            fixed: self.fixed,
+        })
     }
 }
 
