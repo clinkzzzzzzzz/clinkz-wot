@@ -11,6 +11,7 @@ pub struct ConsumedThing<'a, B: Client> {
     client: &'a B,
     routes: &'a [Route<'a, B::Code>],
     peer: B::Peer,
+    progress: crate::Controls,
 }
 
 impl<'a, B: Client> ConsumedThing<'a, B> {
@@ -25,6 +26,7 @@ impl<'a, B: Client> ConsumedThing<'a, B> {
             client,
             routes,
             peer,
+            progress: client.progress(),
         })
     }
 
@@ -44,7 +46,7 @@ pub struct Buffers<'a> {
 
 impl<'a, B: Client> ConsumedThing<'a, B> {
     pub fn progress(&self) -> crate::Controls {
-        self.client.progress()
+        self.progress
     }
 
     pub fn begin(
@@ -165,6 +167,7 @@ pub trait Client {
     where
         Self: 'a;
     fn supports(&self, peer: &Self::Peer, route: &Route<'_, Self::Code>) -> Result<(), Failure>;
+    /// Stable for the installation. Independent commits every applicable family.
     fn progress(&self) -> crate::Controls {
         crate::Controls::Serial
     }

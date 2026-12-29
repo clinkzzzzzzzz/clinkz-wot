@@ -367,6 +367,7 @@ fn recovery_requires_independent_evidence_and_live_authority() {
         (action(), &[QueryAction], "http://example.invalid/q"),
     ]);
     let mut t = st.consumer().unwrap().consume(td).unwrap();
+    assert_eq!(t.progress("x"), Some(wot::Controls::Serial));
     let revoke = t.revoker();
     let invoke = || {
         run(t.execute(
@@ -408,6 +409,7 @@ fn recovery_requires_independent_evidence_and_live_authority() {
         );
         let status = run(invocation.query(options())).unwrap();
         assert!(status.reply.value == Some(v(&format!("http://example.invalid/j/{step}"))));
+        assert_eq!(invocation.progress(), wot::Controls::Serial);
         recovered.push(invocation);
     }
     for cause in [

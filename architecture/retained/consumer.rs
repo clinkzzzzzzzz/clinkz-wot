@@ -190,6 +190,7 @@ impl ConsumedThing {
                 let invoke = |control| Invocation {
                     owner: self.owner.clone(),
                     start: method.primary.clone(),
+                    progress: method.progress,
                     control,
                     query: path(Operation::QueryAction),
                     cancel: path(Operation::CancelAction),
@@ -271,6 +272,7 @@ impl ConsumedThing {
 /// not instruct the remote Thing to cancel. Each later use must satisfy its own security requirements.
 pub struct Invocation {
     owner: Arc<Access>,
+    progress: crate::Controls,
     control: Box<dyn ActionControl>,
     start: Arc<Installed>,
     query: Option<Arc<Installed>>,
@@ -278,6 +280,11 @@ pub struct Invocation {
 }
 
 impl Invocation {
+    /// The original mapping's promise travels with delegated control.
+    pub fn progress(&self) -> crate::Controls {
+        self.progress
+    }
+
     pub fn can_query(&self) -> bool {
         self.query.is_some()
     }

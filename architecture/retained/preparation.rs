@@ -181,11 +181,7 @@ impl Consumer {
                     cause,
                 )
             };
-            if key.op.is_control() {
-                if !index.contains_key(&key.related(key.op.primary())) {
-                    report(Failure::Unsupported);
-                    return Err(Failure::Unsupported);
-                }
+            if !is_start(td, key).inspect_err(|&cause| report(cause))? {
                 continue;
             }
             let method = self
@@ -233,6 +229,21 @@ impl Consumer {
             }))
         })
     }
+}
+
+/// A declared control is covered by a start tuple or refuses the whole Thing.
+pub(crate) fn is_start(td: &ThingDescription, key: &Key) -> Result<bool> {
+    if !key.op.is_control() {
+        return Ok(true);
+    }
+    if !td
+        .structure()
+        .operations
+        .contains_key(&key.related(key.op.primary()))
+    {
+        return Err(Failure::Unsupported);
+    }
+    Ok(false)
 }
 
 /// One ordering, search allowance and error policy for live methods and
@@ -286,6 +297,11 @@ impl Search<'_> {
             let Some(slots) = td.structure().operations.get(&key) else {
                 continue;
             };
+            // This contract resolves controls only against continuing work.
+            // Even a willing foreign adapter cannot create such an origin here.
+            if !start.accepts_continuation(true) {
+                return Ok(None);
+            }
             for &slot in slots {
                 budget.step()?;
                 if td.form(slot).has_body_security()? {

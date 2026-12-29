@@ -1385,3 +1385,30 @@ fn a_foreign_error_cannot_supply_a_response_to_a_new_attachment() {
     );
     assert!(error.response.is_none());
 }
+
+#[test]
+fn synchronous_only_origin_cannot_supply_a_continuing_control_tuple() {
+    let mut description = td(&[
+        (action(), &[InvokeAction], "start"),
+        (action(), &[QueryAction], "status"),
+    ]);
+    let individual = Arc::get_mut(&mut description.0).unwrap();
+    let structure = Arc::get_mut(&mut individual.structure).unwrap();
+    let AffordanceKind::Action { synchronous, .. } =
+        &mut structure.actions.get_mut("x").unwrap().kind
+    else {
+        panic!()
+    };
+    *synchronous = Some(true);
+    let svc = Builder::new(vec![])
+        .client(Client(true, |_: &Family<'_>| panic!("unrealizable family")))
+        .build();
+    assert!(matches!(
+        svc.consumer().unwrap().prepare(&description),
+        Err(Failure::Unsupported)
+    ));
+    assert!(matches!(
+        provisioning::prepare(&description.fixed(), Role::Consumer, &Board, 100),
+        Err(Failure::Unsupported)
+    ));
+}

@@ -8,7 +8,7 @@ use crate::{
         Fixed, Result, Scope, Value,
         binding::{Family, PreparedForm},
         description::AffordanceKind,
-        preparation::{Budget, Search, prepare_path},
+        preparation::{Budget, Search, is_start, prepare_path},
     },
 };
 
@@ -139,7 +139,7 @@ pub fn prepare<'a, T: Translator>(
                 codecs: &[],
             };
             for (key, slots) in &td.structure().operations {
-                if key.op.is_control() {
+                if !is_start(td, key)? {
                     continue;
                 }
                 let chosen =
@@ -172,7 +172,7 @@ pub fn prepare<'a, T: Translator>(
                 if form.has_body_security()? {
                     return Err(Failure::Unsupported);
                 }
-                let path = prepare_path(&[], td, key, form.declaration(key.op).form);
+                let path = prepare_path(&[], td, key, form.index());
                 routes
                     .push(translate(target, translator, &path, None)?.ok_or(Failure::Unsupported)?);
             }
